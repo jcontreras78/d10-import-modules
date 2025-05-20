@@ -1,0 +1,35 @@
+services:
+  txc_csv_imports.import_memberships_commands:
+    class: Drupal\txc_csv_imports\Commands\TxcImportMembershipsCommands
+    arguments: ['@entity_type.manager']
+    tags:
+      - { name: drush.command }
+
+  txc_csv_imports.import_commands:
+    class: Drupal\txc_csv_imports\Commands\TxcImportCommands
+    arguments: ['@logger.channel.default', '@database', '@entity_field.manager']
+    tags:
+      - { name: drush.command }
+
+  txc_csv_imports.contact_import_commands:
+    class: Drupal\txc_csv_imports\Commands\TxcImportContactInfo
+    arguments: ['@logger.channel.default', '@database', '@entity_field.manager']
+    tags:
+      - { name: drush.command }
+
+  drush.commands.txc_csv_imports_delete_duplicate_table:
+    class: Drupal\txc_csv_imports\Commands\TxcImportContactInfo
+    tags:
+      - { name: drush.command }
+
+  txc_csv_imports.validate_memberships_commands:
+    class: Drupal\txc_csv_imports\Commands\TxcValidateMembershipsCommands
+    arguments: ['@logger.channel.default', '@database', '@entity_field.manager']
+    tags:
+      - { name: drush.command }
+  
+  txc_csv_imports.import_quiz_results:
+    class: Drupal\txc_csv_imports\Commands\TxcImportQuizResultsCommands
+    arguments: ['@logger.channel.default', '@database', '@entity_field.manager']
+    tags:
+      - { name: drush.command }

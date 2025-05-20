@@ -1,0 +1,30 @@
+id: rba_lunch_learn_node_alpha
+label: 'RBA lunch and learn node migration'
+source:
+  plugin: csv
+  enclosure: '"'
+  path: modules/custom/rba_new_users_alpha/sources/lunch_learn_node_alpha.csv
+  ids: [ll_id]
+process:
+  uid:
+    - plugin: entity_lookup
+      entity_type: user
+      value_key: name
+      source: ll_uname
+  title: ll_title
+  body: ll_body
+  field_estimated_attendance: ll_estatt
+  field_lunch_learn_course:
+    - plugin: entity_lookup
+      entity_type: node
+      value_key: title
+      bundle_key: type
+      bundle: lunch_learn_course
+      source: ll_course
+  field_time_of_day: ll_tod
+destination:
+  plugin: 'entity:node'
+  default_bundle: lunch_learn_request
+migration_dependencies:
+  required: []
+  optional: []

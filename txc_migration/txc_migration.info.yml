@@ -1,0 +1,5 @@
+name: 'TXC Migration'
+type: module
+description: 'migration helper funcitons'
+package: Custom
+core_version_requirement: ^10 || ^11

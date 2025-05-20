@@ -1,0 +1,229 @@
+<?php
+
+/**
+ * Ensures access has a valid UNIX timestamp.
+ * If the value is missing or invalid, default to 01/01/2025.
+ */
+function txc_migration_force_timestamp($value) {
+  if (!empty($value) && strtotime($value) !== false) {
+    return strtotime($value); // Convert valid date to timestamp
+  }
+  return strtotime('2025-01-01 00:00:00'); // Default to 01/01/2025
+}
+
+
+/**
+ * Prevent duplicate UIDs in field_old_uid while ensuring no duplicates
+ * where UID and field_old_uid_value are the same.
+ */
+function txc_migration_prevent_duplicate_uid(array $values) {
+  // Extract values from the array.
+  $uid = $values[0] ?? NULL;
+  $old_uid = $values[1] ?? NULL;
+
+  if (empty($uid) || empty($old_uid)) {
+    return NULL;
+  }
+
+  try {
+    $database = \Drupal::database();
+
+    // Check if this UID already exists for this exact entity.
+    $existing = $database->select('user__field_old_uid', 'ufu')
+      ->fields('ufu', ['entity_id'])
+      ->condition('field_old_uid_value', $old_uid)
+      ->condition('entity_id', $uid)
+      ->execute()
+      ->fetchField();
+
+    if ($existing) {
+      // ✅ If the UID is already associated with this entity, return NULL to prevent reprocessing.
+      echo "\033[33m[SKIP]\033[0m UID $old_uid already belongs to Entity ID $uid\n";
+      return NULL;
+    }
+
+    // Check if the old UID exists but is assigned to UID 0 (placeholder).
+    $existing_zero_uid = $database->select('user__field_old_uid', 'ufu')
+      ->fields('ufu', ['entity_id'])
+      ->condition('field_old_uid_value', $old_uid)
+      ->condition('entity_id', 0)
+      ->execute()
+      ->fetchField();
+
+    if ($existing_zero_uid) {
+      // ✅ If the UID was previously stored with entity_id = 0, update to real UID.
+      $database->update('user__field_old_uid')
+        ->fields(['entity_id' => $uid])
+        ->condition('field_old_uid_value', $old_uid)
+        ->condition('entity_id', 0)
+        ->execute();
+
+      echo "\033[34m[INFO]\033[0m Updated UID $old_uid from Entity ID 0 → $uid\n";
+      return NULL; // 🔴 Return NULL to prevent migration from reinserting
+    }
+
+    // ✅ Otherwise, insert the new association.
+    $database->insert('user__field_old_uid')
+      ->fields([
+        'entity_id' => $uid,
+        'revision_id' => $uid,
+        'bundle' => 'user',
+        'delta' => 0,
+        'langcode' => 'en',
+        'field_old_uid_value' => $old_uid,
+      ])
+      ->execute();
+
+    echo "\033[32m[INSERT]\033[0m Added new UID: $old_uid → Entity ID $uid\n";
+    return NULL; // 🔴 Return NULL to prevent migration from reinserting
+
+  } catch (\Exception $e) {
+    echo "\033[31m[ERROR]\033[0m Error processing UID $old_uid for Entity ID $uid - " . $e->getMessage() . "\n";
+    return NULL;
+  }
+}
+
+
+
+/**
+ * Prevent duplicate usernames in field_old_uname while allowing shared usernames,
+ * but ensuring no duplicates where name and uid are the same.
+ */
+function txc_migration_prevent_duplicate_uname(array $values) {
+  // Extract values from the array.
+  $name = $values[0] ?? NULL;
+  $uid = $values[1] ?? NULL;
+
+  if (empty($name) || empty($uid)) {
+    return NULL;
+  }
+
+  try {
+    $database = \Drupal::database();
+
+    // Check if this username already exists for this exact UID.
+    $existing = $database->select('user__field_old_uname', 'ufn')
+      ->fields('ufn', ['entity_id'])
+      ->condition('field_old_uname_value', $name)
+      ->condition('entity_id', $uid)
+      ->execute()
+      ->fetchField();
+
+    if ($existing) {
+      // ✅ If the username is already associated with this UID, return NULL to prevent reprocessing.
+      echo "\033[33m[SKIP]\033[0m Username $name already belongs to Entity ID $uid\n";
+      return NULL;
+    }
+
+    // Check if the name exists but is assigned to UID 0 (placeholder).
+    $existing_zero_uid = $database->select('user__field_old_uname', 'ufn')
+      ->fields('ufn', ['entity_id'])
+      ->condition('field_old_uname_value', $name)
+      ->condition('entity_id', 0)
+      ->execute()
+      ->fetchField();
+
+    if ($existing_zero_uid) {
+      // ✅ If the name was previously stored with entity_id = 0, update to real UID.
+      $database->update('user__field_old_uname')
+        ->fields(['entity_id' => $uid])
+        ->condition('field_old_uname_value', $name)
+        ->condition('entity_id', 0)
+        ->execute();
+
+      echo "\033[34m[INFO]\033[0m Updated Username $name from Entity ID 0 → $uid\n";
+      return NULL; // 🔴 Return NULL to prevent migration from reinserting
+    }
+
+    // ✅ Otherwise, insert the new association.
+    $database->insert('user__field_old_uname')
+      ->fields([
+        'entity_id' => $uid,
+        'revision_id' => $uid,
+        'bundle' => 'user',
+        'delta' => 0,
+        'langcode' => 'en',
+        'field_old_uname_value' => $name,
+      ])
+      ->execute();
+
+    echo "\033[32m[INSERT]\033[0m Added new Username: $name → Entity ID $uid\n";
+    return NULL; // 🔴 Return NULL to prevent migration from reinserting
+
+  } catch (\Exception $e) {
+    echo "\033[31m[ERROR]\033[0m Error processing Username $name for Entity ID $uid - " . $e->getMessage() . "\n";
+    return NULL;
+  }
+}
+
+
+/**
+ * Prevent duplicate emails in field_old_email while allowing shared emails,
+ * but ensuring no duplicates where email and uid are the same.
+ */
+function txc_migration_prevent_duplicate_email(array $values) {
+  // Extract values from the array.
+  $email = $values[0] ?? NULL;
+  $uid = $values[1] ?? NULL;
+
+  if (empty($email) || empty($uid)) {
+    return NULL;
+  }
+
+  try {
+    $database = \Drupal::database();
+
+    // Check if this email already exists for this exact UID.
+    $existing = $database->select('user__field_old_email', 'ufe')
+      ->fields('ufe', ['entity_id'])
+      ->condition('field_old_email_value', $email)
+      ->condition('entity_id', $uid)
+      ->execute()
+      ->fetchField();
+
+    if ($existing) {
+      // ✅ If the email is already associated with this UID, return NULL to prevent reprocessing.
+      echo "\033[33m[SKIP]\033[0m Email $email already belongs to UID $uid\n";
+      return NULL;
+    }
+
+    // Check if the email exists but is assigned to UID 0 (placeholder).
+    $existing_zero_uid = $database->select('user__field_old_email', 'ufe')
+      ->fields('ufe', ['entity_id'])
+      ->condition('field_old_email_value', $email)
+      ->condition('entity_id', 0)
+      ->execute()
+      ->fetchField();
+
+    if ($existing_zero_uid) {
+      // ✅ If the email was previously stored with UID 0, update to real UID.
+      $database->update('user__field_old_email')
+        ->fields(['entity_id' => $uid])
+        ->condition('field_old_email_value', $email)
+        ->condition('entity_id', 0)
+        ->execute();
+
+      echo "\033[34m[INFO]\033[0m Updated Email $email from UID 0 → $uid\n";
+      return NULL; // 🔴 Return NULL to prevent migration from reinserting
+    }
+
+    // ✅ Otherwise, insert the new association.
+    $database->insert('user__field_old_email')
+      ->fields([
+        'entity_id' => $uid,
+        'revision_id' => $uid,
+        'bundle' => 'user',
+        'delta' => 0,
+        'langcode' => 'en',
+        'field_old_email_value' => $email,
+      ])
+      ->execute();
+
+    echo "\033[32m[INSERT]\033[0m Added new Email: $email → UID $uid\n";
+    return NULL; // 🔴 Return NULL to prevent migration from reinserting
+
+  } catch (\Exception $e) {
+    echo "\033[31m[ERROR]\033[0m Error processing Email $email for UID $uid - " . $e->getMessage() . "\n";
+    return NULL;
+  }
+}

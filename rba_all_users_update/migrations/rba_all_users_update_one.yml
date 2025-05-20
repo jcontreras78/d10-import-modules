@@ -1,0 +1,21 @@
+id: rba_all_users_update_one
+label: 'RBA all users update fields'
+source:
+  plugin: csv
+  enclosure: '"'
+  path: modules/custom/rba_all_users_update/sources/rba_all_users_update_one.csv
+  ids: [rba_uid]
+process:
+  uid:
+    - plugin: entity_lookup
+      entity_type: user
+      value_key: name
+      source: old_name
+  field_old_uid: old_uid	
+  field_old_uname: old_name
+  field_old_email: old_email
+destination:
+  plugin: 'entity:user'
+migration_dependencies:
+  required: []
+  optional: []

@@ -1,0 +1,7 @@
+txc_users_import.test:
+  path: '/txc-users-import/test'
+  defaults:
+    _controller: '\Drupal\txc_users_import\Controller\TestController::test'
+    _title: 'TXC Import Test'
+  requirements:
+    _permission: 'access content'

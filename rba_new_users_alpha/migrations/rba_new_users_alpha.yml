@@ -1,0 +1,58 @@
+id: rba_new_users_alpha
+label: 'RBA new users migration alpha'
+source:
+  plugin: csv
+  enclosure: '"'
+  path: modules/custom/rba_new_users_alpha/sources/rba_new_users_alpha.csv
+  ids: ['unique_id']
+process:
+  mail: user_email
+  init: user_email
+  timezone: user_timezone
+  name:
+    - plugin: make_unique_entity_field
+      source: public_name
+      entity_type: user
+      field: name
+      postfix: _
+  pass:
+    plugin: callback
+    callable: md5
+    source: user_password
+  status:
+    plugin: static_map
+    source: user_status
+    map:
+      inactive: 0
+      active: 1
+  created:
+    - plugin: format_date
+      source: member_since
+      from_format: 'Y/m/j'
+      to_format: 'U'
+  changed: '@created'
+  access: '@created'
+  login: '@created'
+  roles:
+    - plugin: skip_on_empty
+      method: process
+      source: 'user_roles'
+    - plugin: explode
+      delimiter: ','
+    - plugin: callback
+      callable: trim
+    - plugin: static_map
+      map:
+        'presenter': presenter
+        'manufacturer': manufacturer
+        'staff': staff
+      default_value: null
+  field_old_uid: old_uid
+destination:
+  plugin: 'entity:user'
+  md5_passwords: true
+migration_dependencies:
+  required: []
+  optional: []
+
+

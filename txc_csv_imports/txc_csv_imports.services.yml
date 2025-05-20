@@ -1,0 +1,13 @@
+services:
+  txc_csv_imports.menu_link.upload_csv:
+    class: Drupal\Core\Menu\MenuLinkDefault
+    arguments:
+      - 'txc_csv_imports.upload_form'
+      - []
+      - ''
+      - 'system.admin_config_system'
+      - 0
+      - 'menu_link_content'
+      - []
+    tags:
+      - { name: 'menu.link' }

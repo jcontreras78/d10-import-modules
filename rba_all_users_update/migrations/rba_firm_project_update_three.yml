@@ -1,0 +1,42 @@
+id: rba_firm_project_update_three
+label: 'RBA firm project scope paragraphs update three'
+source:
+  plugin: csv
+  enclosure: '"'
+  path: modules/custom/rba_all_users_update/sources/rba_firm_project_update_three.csv
+  ids: [rba_fp_id]
+  track_changes: TRUE
+process:
+  field_firm_project_scope:
+    -  plugin: skip_on_empty
+       source: firm_project
+       method: process
+       message: 'No firm project scope'
+    -  plugin: explode
+       delimiter: ','
+    -  plugin: callback
+       callable: trim
+    -  plugin: entity_lookup
+       value_key: name
+       bundle_key: vid
+       bundle: firm_project_scope
+       entity_type: taxonomy_term
+       ignore_case: true
+  field_firm_project_scope_other:
+    -  plugin: skip_on_empty
+       source: firm_project_other
+       method: process
+       message: 'No firm project other.'
+    -  plugin: explode
+       delimiter: ','
+    -  plugin: callback
+       callable: trim
+    -  plugin: entity_generate
+       entity_type: taxonomy_term
+       value_key: name
+       bundle_key: vid
+       bundle: firm_project_scope
+       ignore_case: true
+destination:
+  plugin: 'entity_reference_revisions:paragraph'
+  default_bundle: firm_project_scope

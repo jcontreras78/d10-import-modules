@@ -1,0 +1,10 @@
+name: 'TXC CSV Imports'
+type: module
+description: 'Custom module for importing profiles from CSV files.'
+package: Custom
+core_version_requirement: ^10
+dependencies:
+  - drupal:profile
+  - drupal:file
+  - drupal:paragraphs
+  - drupal:taxonomy

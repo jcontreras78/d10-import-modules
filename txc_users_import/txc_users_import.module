@@ -1,0 +1,115 @@
+<?php
+
+/**
+ * Directly insert users into the database.
+ *
+ * @param array $user_data
+ *   Array of user data to import.
+ */
+function txc_users_import_insert_users(array $user_data) {
+  $role_mapping = [
+    'administrator' => 'administrator',
+    'manufacturer' => 'manufacturer',
+    'staff' => 'staff',
+  ];
+
+  $database = \Drupal::database();
+
+  foreach ($user_data as $data) {
+    // Check if the user already exists by the old UID.
+    $existing_users = $database->select('user__field_old_uid', 'f')
+      ->fields('f', ['entity_id'])
+      ->condition('field_old_uid_value', $data['Uid'])
+      ->execute()
+      ->fetchCol();
+
+    if (!empty($existing_users)) {
+      \Drupal::logger('txc_users_import')->notice('User with UID @uid already exists. Skipping.', [
+        '@uid' => $data['Uid'],
+      ]);
+      continue;
+    }
+
+    // Start a database transaction.
+    $transaction = $database->startTransaction();
+
+    try {
+      // Insert into users_field_data.
+      $uid = $database->insert('users_field_data')
+        ->fields([
+          'name' => $data['Name'],
+          'mail' => $data['E-mail'],
+          'status' => (int) $data['status'],
+          'created' => strtotime($data['Created']),
+          'access' => strtotime($data['Last']),
+          'langcode' => 'en',
+        ])
+        ->execute();
+
+      // Insert into users table.
+      $database->insert('users')
+        ->fields([
+          'uid' => $uid,
+          'uuid' => \Drupal::service('uuid')->generate(),
+          'init' => $data['E-mail'],
+          'pass' => user_password(), // Generates a random password.
+        ])
+        ->execute();
+
+      // Insert custom field for old UID.
+      $database->insert('user__field_old_uid')
+        ->fields([
+          'entity_id' => $uid,
+          'field_old_uid_value' => $data['Uid'],
+        ])
+        ->execute();
+
+      // Insert roles.
+      if (!empty($data['Roles'])) {
+        $role_labels = explode(',', $data['Roles']);
+        foreach ($role_labels as $role_label) {
+          $role_label = trim($role_label);
+          if (isset($role_mapping[$role_label])) {
+            $database->insert('user__roles')
+              ->fields([
+                'entity_id' => $uid,
+                'roles_target_id' => $role_mapping[$role_label],
+              ])
+              ->execute();
+          }
+        }
+      }
+
+      // Commit the transaction.
+      $transaction->commit();
+      \Drupal::logger('txc_users_import')->info('User @name created successfully.', ['@name' => $data['Name']]);
+    }
+    catch (\Exception $e) {
+      // Rollback on error.
+      $transaction->rollback();
+      \Drupal::logger('txc_users_import')->error('Error creating user @name: @error', [
+        '@name' => $data['Name'],
+        '@error' => $e->getMessage(),
+      ]);
+    }
+  }
+}
+
+
+function txc_users_import_parse_csv_and_import($file_path) {
+  if (!file_exists($file_path)) {
+    \Drupal::messenger()->addError(t('The file @file does not exist.', ['@file' => $file_path]));
+    return;
+  }
+
+  $rows = array_map('str_getcsv', file($file_path));
+  $headers = str_getcsv(array_shift($rows), ';'); // Adjust for semicolon-separated CSV.
+
+  $user_data = [];
+  foreach ($rows as $row) {
+    $user_data[] = array_combine($headers, $row);
+  }
+
+  // Import users directly into the database.
+  txc_users_import_insert_users($user_data);
+}

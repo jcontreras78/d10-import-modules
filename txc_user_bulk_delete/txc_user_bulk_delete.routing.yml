@@ -1,0 +1,15 @@
+txc_user_bulk_delete.bulk_delete_form:
+  path: '/admin/config/system/user-bulk-delete'
+  defaults:
+    _form: '\Drupal\txc_user_bulk_delete\Form\BulkDeleteForm'
+    _title: 'User and Profile Bulk Delete'
+  requirements:
+    _permission: 'administer user bulk delete'
+  options:
+    _admin_route: true
+  menu:
+    name: admin
+    parent: system.admin_config_system
+    title: 'User and Profile Bulk Delete'
+    description: 'Bulk delete users and profiles except those linked to UID 0 and 1.'
+    weight: 100

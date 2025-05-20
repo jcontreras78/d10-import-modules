@@ -1,0 +1,28 @@
+id: rba_telephone_update_two
+label: 'RBA telephone type paragraphs two'
+source:
+  plugin: csv
+  enclosure: '"'
+  path: modules/custom/rba_all_users_update/sources/rba_telephone_update_two.csv
+  ids: [rba_tel_id]
+  track_changes: TRUE
+process:
+  field_telephone: telephone
+  field_telephone_type:
+    -  plugin: skip_on_empty
+       source: telephone_type
+       method: process
+       message: 'No telephone type.'
+    -  plugin: explode
+       delimiter: ','
+    -  plugin: callback
+       callable: trim
+    -  plugin: entity_lookup
+       value_key: name
+       bundle_key: vid
+       bundle: telephone_contact_types
+       entity_type: taxonomy_term
+       ignore_case: true
+destination:
+  plugin: 'entity_reference_revisions:paragraph'
+  default_bundle: telephone

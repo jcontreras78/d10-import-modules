@@ -1,0 +1,7 @@
+txc_csv_imports.upload_form:
+  path: '/admin/config/system/txc-csv-imports/upload'
+  defaults:
+    _form: '\Drupal\txc_csv_imports\Form\CsvUploadForm'
+    _title: 'Upload CSV'
+  requirements:
+    _permission: 'administer site configuration'

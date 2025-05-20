@@ -1,0 +1,8 @@
+name: Credited Hours Field Formatter
+type: module
+description: 'Formatter for displaying credited hours for courses'
+core_version_requirement: ^9 || ^10
+package: Field formatters
+dependencies:
+  - drupal:field
+version: '9.x-1.0.0'

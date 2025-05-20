@@ -1,0 +1,70 @@
+dependencies: {  }
+id: d7_quiz
+class: null
+field_plugin_method: null
+cck_plugin_method: null
+migration_tags:
+  - 'Drupal 7'
+  - Content
+migration_group: quizzes
+label: 'Content - quiz'
+source:
+  plugin: d7_quiz
+  node_type: quiz
+  translations: false
+process:
+  type:
+    plugin: default_value
+    default_value: quiz
+  title: title
+  body:
+    plugin: sub_process
+    source: body
+    process:
+      value: value
+      format:
+        plugin: default_value
+        default_value: basic_minimal
+  max_score_for_random: max_score_for_random
+  pass_rate: pass_rate
+  summary_pass: summary_pass
+  summary_default: summary_default
+  randomization: randomization
+  backwards_navigation: backwards_navigation
+  keep_results: keep_results
+  repeat_until_correct: repeat_until_correct
+  takes: takes
+  show_attempt_stats: show_attempt_stats
+  time_limit: time_limit
+  max_score: max_score
+  allow_skipping: allow_skipping
+  allow_resume: allow_resume
+  allow_jumping: allow_jumping
+  show_passed: show_passed
+  mark_doubtful: mark_doubtful
+  number_of_random_questions: number_of_random_questions
+  status: status
+  created: created
+  changed: changed
+  _para_result_options:
+    -
+      source: result_options
+      plugin: migration_lookup
+      migration: quiz_result_options
+      no_stub: true
+  result_options:
+    -
+      plugin: sub_process
+      source: '@_para_result_options'
+      process:
+        target_id: '0'
+        target_revision_id: '1'
+        langcode: language
+  review_options:
+    plugin: default_quiz_results
+destination:
+  plugin: 'entity:quiz'
+migration_dependencies:
+  required:
+    - d7_user
+  optional: {  }

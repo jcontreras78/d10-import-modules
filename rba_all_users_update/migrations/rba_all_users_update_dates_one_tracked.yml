@@ -1,0 +1,46 @@
+id: rba_all_users_update_dates_one_tracked
+label: 'RBA all users update dates fields tracked'
+source:
+  plugin: csv
+  enclosure: '"'
+  path: modules/custom/rba_all_users_update/sources/rba_all_users_update_dates_one_tracked.csv
+  ids: [rba_uid]
+  track_changes: TRUE
+process:
+  uid:
+    plugin: migration_lookup
+    migration: rba_all_users_update_one
+    source: rba_uid
+  created:
+    - plugin: format_date
+      source: ucreated
+      from_format: 'F j, Y H:i:s'
+      to_format: 'U'
+      from_timezone: 'UTC'
+      to_timezone: 'UTC'
+  changed:
+    - plugin: format_date
+      source: uupdated
+      from_format: 'F j, Y H:i:s'
+      to_format: 'U'
+      from_timezone: 'UTC'
+      to_timezone: 'UTC'
+  access:
+    - plugin: format_date
+      source: uaccess
+      from_format: 'F j, Y H:i:s'
+      to_format: 'U'
+      from_timezone: 'UTC'
+      to_timezone: 'UTC'
+  login:
+    - plugin: format_date
+      source: ulogin
+      from_format: 'F j, Y H:i:s'
+      to_format: 'U'
+      from_timezone: 'UTC'
+      to_timezone: 'UTC'
+destination:
+  plugin: 'entity:user'
+migration_dependencies:
+  required: []
+  optional: []

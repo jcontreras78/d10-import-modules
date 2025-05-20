@@ -1,0 +1,106 @@
+<?php
+
+use Drupal\field\Entity\FieldStorageConfig;
+use Drupal\field\Entity\FieldConfig;
+
+/**
+ * Implements hook_menu_links_discovered_alter().
+ */
+function txc_user_bulk_delete_menu_links_discovered_alter(array &$links) {
+  $links['txc_user_bulk_delete.bulk_delete_form'] = [
+    'title' => 'User Bulk Delete',
+    'description' => 'Delete all users except UID 0 and 1.',
+    'route_name' => 'txc_user_bulk_delete.bulk_delete_form',
+    'parent' => 'system.admin_config_system',
+    'menu_name' => 'admin',
+    'weight' => 100,
+  ];
+}
+
+/**
+ * Implements hook_install().
+ */
+function txc_user_bulk_delete_install() {
+  // Create field_domain_all_affiliates if it does not exist.
+  if (!FieldStorageConfig::loadByName('user', 'field_domain_all_affiliates')) {
+    FieldStorageConfig::create([
+      'field_name' => 'field_domain_all_affiliates',
+      'entity_type' => 'user',
+      'type' => 'entity_reference',
+      'settings' => [
+        'target_type' => 'node',
+      ],
+      'cardinality' => -1,
+    ])->save();
+
+    FieldConfig::create([
+      'field_name' => 'field_domain_all_affiliates',
+      'entity_type' => 'user',
+      'bundle' => 'user',
+      'label' => 'Domain All Affiliates',
+      'description' => 'A placeholder field for bulk delete.',
+    ])->save();
+  }
+
+  // Create field_domain_access if it does not exist.
+  if (!FieldStorageConfig::loadByName('user', 'field_domain_access')) {
+    FieldStorageConfig::create([
+      'field_name' => 'field_domain_access',
+      'entity_type' => 'user',
+      'type' => 'entity_reference',
+      'settings' => [
+        'target_type' => 'node',
+      ],
+      'cardinality' => -1,
+    ])->save();
+
+    FieldConfig::create([
+      'field_name' => 'field_domain_access',
+      'entity_type' => 'user',
+      'bundle' => 'user',
+      'label' => 'Domain Access',
+      'description' => 'A placeholder field for bulk delete.',
+    ])->save();
+  }
+}
+
+/**
+ * Deletes all profile entities except those associated with user ID 0 or 1.
+ */
+function txc_user_bulk_delete_delete_all_profiles_except_user_0_and_1() {
+  // Load the profile entity type.
+  $entity_type = 'profile'; // Adjust this if your profile entity type differs.
+  $entity_storage = \Drupal::entityTypeManager()->getStorage($entity_type);
+
+  // Query to load profile entities excluding those associated with user IDs 0 and 1.
+  $query = $entity_storage->getQuery()
+    ->accessCheck(FALSE)
+    ->condition('uid', [0, 1], 'NOT IN'); // Exclude profiles for user ID 0 and 1.
+  $profile_ids = $query->execute();
+
+  if (!empty($profile_ids)) {
+    // Load and delete the profiles.
+    $profiles = $entity_storage->loadMultiple($profile_ids);
+    $entity_storage->delete($profiles);
+
+    \Drupal::logger('txc_user_bulk_delete')->notice('Deleted @count profiles, excluding those for user ID 0 and 1.', [
+      '@count' => count($profiles),
+    ]);
+  } else {
+    \Drupal::logger('txc_user_bulk_delete')->notice('No profiles found for deletion (excluding user ID 0 and 1).');
+  }
+}
+
+
+/**
+ * Implements hook_drush_command().
+ */
+function txc_user_bulk_delete_drush_command() {
+  $items = [];
+  $items['txc:delete-profiles-except'] = [
+    'callback' => 'txc_user_bulk_delete_delete_all_profiles_except_user_0_and_1',
+    'description' => 'Delete all profiles except those for user ID 0 and 1.',
+  ];
+  return $items;
+}
+

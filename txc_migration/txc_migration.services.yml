@@ -1,0 +1,6 @@
+services:
+  txc_migration.migrate_user_subscriber:
+    class: Drupal\txc_migration\EventSubscriber\MigrateUserSubscriber
+    arguments: ['@state']
+    tags:
+      - { name: event_subscriber }

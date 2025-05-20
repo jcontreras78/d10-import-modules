@@ -1,0 +1,46 @@
+id: rba_new_users_alpha_dates_tracked
+label: 'RBA new user alpha dates fields tracked'
+source:
+  plugin: csv
+  enclosure: '"'
+  path: modules/custom/rba_new_users_alpha/sources/rba_new_users_alpha_dates_tracked.csv
+  ids: [unique_id]
+  track_changes: TRUE
+process:
+  uid:
+    plugin: migration_lookup
+    migration: rba_new_users_alpha
+    source: unique_id
+  created:
+    - plugin: format_date
+      source: ucreated
+      from_format: 'F j, Y H:i:s'
+      to_format: 'U'
+      from_timezone: 'UTC'
+      to_timezone: 'UTC'
+  changed:
+    - plugin: format_date
+      source: uupdated
+      from_format: 'F j, Y H:i:s'
+      to_format: 'U'
+      from_timezone: 'UTC'
+      to_timezone: 'UTC'
+  access:
+    - plugin: format_date
+      source: uaccess
+      from_format: 'F j, Y H:i:s'
+      to_format: 'U'
+      from_timezone: 'UTC'
+      to_timezone: 'UTC'
+  login:
+    - plugin: format_date
+      source: ulogin
+      from_format: 'F j, Y H:i:s'
+      to_format: 'U'
+      from_timezone: 'UTC'
+      to_timezone: 'UTC'
+destination:
+  plugin: 'entity:user'
+migration_dependencies:
+  required: []
+  optional: []

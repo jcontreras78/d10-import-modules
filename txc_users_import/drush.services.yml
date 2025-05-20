@@ -1,0 +1,5 @@
+services:
+  txc_users_import.commands:
+    class: Drupal\txc_users_import\Commands\TxcUsersImportCommands
+    tags:
+      - { name: drush.command }

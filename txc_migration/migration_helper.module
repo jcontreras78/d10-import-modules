@@ -1,0 +1,16 @@
+<?php
+
+use Drupal\Core\Mail\MailManagerInterface;
+use Drupal\Core\State\StateInterface;
+use Drupal\migrate\MigrateSkipProcessException;
+
+/**
+ * Implements hook_mail_alter().
+ */
+function txc_migration_mail_alter(array &$message) {
+  // Check if migration is in progress (set in the migration process).
+  if (\Drupal::state()->get('txc_migration_disable_emails', FALSE)) {
+    // Prevent sending emails by setting an empty 'to' address.
+    $message['to'] = '';
+  }
+}

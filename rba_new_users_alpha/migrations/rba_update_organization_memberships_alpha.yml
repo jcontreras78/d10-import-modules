@@ -1,0 +1,28 @@
+id: rba_update_organization_memberships_alpha
+label: 'RBA organization memberships profile migration alpha'
+source:
+  plugin: csv
+  enclosure: '"'
+  path: modules/custom/rba_new_users_alpha/sources/full_org_membership_alpha.csv
+  ids: [unique_id]
+process:
+  uid:
+    plugin: migration_lookup
+    migration: rba_new_users_alpha
+    source: unique_id
+  field_aia_member_number: aia
+  field_aibd_member_number: aibd
+  field_asla_member_number: asla
+  field_aspe_member_number: aspe
+  field_clarb_member_number: clarb
+  field_csla_member_number: csla
+  field_gbci_member_number: gbci
+  field_idcec_member_number: idcec
+  field_rcep_member_number: rcep
+  field_state_member_number: state
+destination:
+  plugin: 'entity:profile'
+  default_bundle: organization_memberships
+migration_dependencies:
+  required: []
+  optional: []

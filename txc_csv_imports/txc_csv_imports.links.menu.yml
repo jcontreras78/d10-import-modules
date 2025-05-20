@@ -1,0 +1,6 @@
+txc_csv_imports.upload_form_link:
+  title: 'Upload CSV'
+  route_name: txc_csv_imports.upload_form
+  parent: system.admin_config_system
+  description: 'Upload CSV files for importing profiles.'
+  weight: 10

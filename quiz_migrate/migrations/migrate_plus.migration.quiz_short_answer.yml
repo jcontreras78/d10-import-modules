@@ -1,0 +1,45 @@
+langcode: en
+status: true
+dependencies: { }
+id: quiz_short_answer
+class: null
+field_plugin_method: null
+cck_plugin_method: null
+migration_tags:
+  - 'Drupal 7'
+  - Content
+migration_group: quizzes
+label: 'Quiz - Short Answer questions'
+source:
+  plugin: quiz_question_short_answer
+  node_type: short_answer
+  translations: false
+process:
+  type:
+    plugin: default_value
+    default_value: short_answer
+  title: title
+  status: status
+  uid:
+    -
+      plugin: migration_lookup
+      migration: d7_user
+      source: node_uid
+    -
+      plugin: default_value
+      default_value: 1
+  body:
+    plugin: sub_process
+    source: body
+    process:
+      value: value
+      format:
+        plugin: default_value
+        default_value: basic_html
+  short_answer_correct: correct_answer
+  short_answer_evaluation: correct_answer_evaluation
+  max_score: max_score
+  feedback: feedback
+  changed: changed
+destination:
+  plugin: 'entity:quiz_question'

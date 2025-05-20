@@ -1,0 +1,32 @@
+<?php
+
+/**
+ * @file
+ * Contains hooks and custom code for the TXC CSV Imports module.
+ */
+
+/**
+ * Implements hook_help().
+ */
+function txc_csv_imports_help($route_name, \Drupal\Core\Routing\RouteMatchInterface $route_match) {
+  switch ($route_name) {
+    case 'help.page.txc_csv_imports':
+      return '<p>' . t('The TXC CSV Imports module allows importing profiles via CSV.') . '</p>';
+  }
+}
+
+/**
+ * Implements hook_menu_links_discovered_alter().
+ *
+ * Adds a menu item for the CSV import form.
+ */
+function txc_csv_imports_menu_links_discovered_alter(&$links) {
+  // Add a menu link for the import form under Configuration > System.
+  $links['txc_csv_imports.upload'] = [
+    'title' => 'Import Contact Info Profiles',
+    'description' => 'Upload CSV files for importing profiles.',
+    'route_name' => 'txc_csv_imports.upload_form',
+    'parent' => 'system.admin_config_system', // Places it under "Configuration > System".
+    'weight' => 0,
+  ];
+}

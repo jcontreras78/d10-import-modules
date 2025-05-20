@@ -1,0 +1,94 @@
+id: rba_contact_information_update_one
+label: 'RBA full contact information profile migration alpha'
+source:
+  plugin: csv
+  enclosure: '"'
+  path: modules/custom/rba_all_users_update/sources/rba_contact_information_update_one.csv
+  ids: [rba_uid]
+process:
+  uid:
+    plugin: migration_lookup
+    migration: rba_all_users_update_one
+    source: rba_uid
+  pseudo_suffix_paragraph:
+    plugin: migration_lookup
+    migration: rba_suffix_update_one
+    source: suffix_ref
+  field_suffix_paragraph:
+    plugin: sub_process
+    source:
+      - '@pseudo_suffix_paragraph'
+    process:
+      target_id: '0'
+      target_revision_id: '1'
+  pseudo_firm_project_paragraph:
+    plugin: migration_lookup
+    migration: rba_firm_project_update_one
+    source: firm_project_ref
+  field_firm_project_scope_paragra:
+    plugin: sub_process
+    source:
+      - '@pseudo_firm_project_paragraph'
+    process:
+      target_id: '0'
+      target_revision_id: '1'
+  pseudo_how_did_paragraph:
+    plugin: migration_lookup
+    migration: rba_how_did_update_one
+    source: how_did_ref
+  field_how_did_you_find_paragraph:
+    plugin: sub_process
+    source:
+      - '@pseudo_how_did_paragraph'
+    process:
+      target_id: '0'
+      target_revision_id: '1'
+  pseudo_telephone_paragraph:
+    plugin: migration_lookup
+    migration: rba_telephone_update_one
+    source: telephone_ref
+  field_telephone:
+    plugin: sub_process
+    source:
+      - '@pseudo_telephone_paragraph'
+    process:
+      target_id: '0'
+      target_revision_id: '1'
+  field_company_name: company_name
+  field_date_of_birth/value:
+    - plugin: format_date
+      source: date_of_birth
+      from_format: 'Y/m/j'
+      to_format: 'Y-m-d'
+  field_first_name: first_name
+  field_last_name: last_name
+  field_social_media_profile_s_: social_media_link
+  field_old_pid: old_pid
+  field_profession:
+       plugin: entity_lookup
+       source: profession
+       value_key: name
+       bundle_key: vid
+       bundle: profession
+       entity_type: taxonomy_term
+       ignore_case: true
+  field_job_title:
+       plugin: entity_lookup
+       source: job_title
+       value_key: name
+       bundle_key: vid
+       bundle: job_title
+       entity_type: taxonomy_term
+       ignore_case: true
+  address/address_line1: address_line1
+  address/address_line2: address_line2
+  address/locality: city
+  address/administrative_area: state
+  address/postal_code: zip
+  address/country_code: country
+destination:
+  plugin: 'entity:profile'
+  default_bundle: contact_information
+migration_dependencies:
+  required: []
+  optional: []

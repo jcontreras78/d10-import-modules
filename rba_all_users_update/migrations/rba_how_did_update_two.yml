@@ -1,0 +1,42 @@
+id: rba_how_did_update_two
+label: 'RBA how did you find us paragraphs two'
+source:
+  plugin: csv
+  enclosure: '"'
+  path: modules/custom/rba_all_users_update/sources/rba_how_did_update_two.csv
+  ids: [rba_hd_id]
+  track_changes: TRUE
+process:
+  field_how_did_you_find_or_hear_a:
+    -  plugin: skip_on_empty
+       source: how_did
+       method: process
+       message: 'No how did you find or hear about us'
+    -  plugin: explode
+       delimiter: ','
+    -  plugin: callback
+       callable: trim
+    -  plugin: entity_lookup
+       value_key: name
+       bundle_key: vid
+       bundle: how_did_you_find_or_hear_about_t
+       entity_type: taxonomy_term
+       ignore_case: true
+  field_how_did_you_find_other:
+    -  plugin: skip_on_empty
+       source: how_did_other
+       method: process
+       message: 'No how did you find us other.'
+    -  plugin: explode
+       delimiter: ','
+    -  plugin: callback
+       callable: trim
+    -  plugin: entity_generate
+       entity_type: taxonomy_term
+       value_key: name
+       bundle_key: vid
+       bundle: how_did_you_find_or_hear_about_t
+       ignore_case: true
+destination:
+  plugin: 'entity_reference_revisions:paragraph'
+  default_bundle: how_did_you_find_or_hear_about_t

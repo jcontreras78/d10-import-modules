@@ -1,0 +1,4 @@
+administer user bulk delete:
+  title: 'Administer User Bulk Delete'
+  description: 'Allows access to the user bulk delete functionality.'
+  restrict access: true

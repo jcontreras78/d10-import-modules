@@ -1,0 +1,42 @@
+id: rba_suffix_update_three
+label: 'RBA suffix paragraphs three'
+source:
+  plugin: csv
+  enclosure: '"'
+  path: modules/custom/rba_all_users_update/sources/rba_suffix_update_three.csv
+  ids: [rba_suf_id]
+  track_changes: TRUE
+process:
+  field_suffix:
+    -  plugin: skip_on_empty
+       source: suffix
+       method: process
+       message: 'No suffix.'
+    -  plugin: explode
+       delimiter: ','
+    -  plugin: callback
+       callable: trim
+    -  plugin: entity_lookup
+       value_key: name
+       bundle_key: vid
+       bundle: suffix
+       entity_type: taxonomy_term
+       ignore_case: true
+  field_suffix_other:
+    -  plugin: skip_on_empty
+       source: suffix_other
+       method: process
+       message: 'No suffix other.'
+    -  plugin: explode
+       delimiter: ','
+    -  plugin: callback
+       callable: trim
+    -  plugin: entity_generate
+       entity_type: taxonomy_term
+       value_key: name
+       bundle_key: vid
+       bundle: suffix
+       ignore_case: true
+destination:
+  plugin: 'entity_reference_revisions:paragraph'
+  default_bundle: suffix

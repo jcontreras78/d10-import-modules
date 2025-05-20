@@ -1,0 +1,21 @@
+id: rba_new_users_alpha_usernamefix_d7olduid_migrate
+label: 'RBA new users username elipses fix and d7 old uid migrate'
+source:
+  plugin: csv
+  enclosure: '"'
+  path: modules/custom/rba_new_users_alpha/sources/rba_new_users_username_olduid_migrate.csv
+  ids: [unique_id]
+process:
+  uid:
+    plugin: migration_lookup
+    migration: rba_new_users_alpha
+    source: unique_id
+  name:
+    - plugin: get
+      source: public_name
+  field_old_uid: old_uid
+destination:
+  plugin: 'entity:user'
+migration_dependencies:
+  required: []
+  optional: []

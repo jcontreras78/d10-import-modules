@@ -1,0 +1,168 @@
+id: users
+label: Import Users
+source:
+  plugin: csv
+  path: /var/www/html/D7_exports/users/d7_users_export.csv
+  delimiter: ';'
+  enclosure: '"'
+  header_row_count: 1
+  ids: 
+    - uid
+  debug: true
+  column_names:
+    uid: uid
+    name: name
+    email: email
+    status: status
+    created: created
+    changed: changed
+    access: access
+    login: login
+    timezone: timezone
+    init: init
+    roles: roles
+    password: password
+
+process:
+  uid:
+    plugin: callback
+    callable: intval
+    source: uid
+
+  name: name
+
+  mail: email
+
+  created:
+    plugin: format_date
+    from_format: 'Y-m-d H:i:s'
+    to_format: 'U'
+    source: created
+
+  changed:
+    -
+      plugin: skip_on_empty
+      method: process
+      source: changed
+    -
+      plugin: format_date
+      from_format: 'Y-m-d H:i:s'
+      to_format: 'U'
+      source: changed
+
+  access:
+    -
+      plugin: callback
+      callable: txc_migration_force_timestamp
+      source: access
+
+  login:
+    -
+      plugin: skip_on_empty
+      method: process
+      source: login
+    -
+      plugin: format_date
+      from_format: 'Y-m-d H:i:s'
+      to_format: 'U'
+      source: login
+
+  status:
+    plugin: callback
+    callable: intval
+    source: status
+
+  roles:
+    -
+      plugin: skip_on_empty
+      method: process
+      source: roles
+    -
+      plugin: explode
+      delimiter: ','
+    -
+      plugin: default_value
+      default_value: authenticated
+
+  timezone:
+    plugin: get
+    source: timezone
+
+  init:
+    plugin: get
+    source: init
+
+  pass:
+    plugin: get
+    source: password
+
+  field_old_email:
+    -
+      plugin: skip_on_empty
+      source: email
+      method: process
+    -
+      plugin: callback
+      callable: txc_migration_prevent_duplicate_email
+      source:
+        - email
+        - uid
+
+  field_old_uid:
+    -
+      plugin: skip_on_empty
+      source: uid
+      method: process
+    -
+      plugin: callback
+      callable: txc_migration_prevent_duplicate_uid
+      source:
+        - uid
+        - name
+
+  field_old_uname:
+    -
+      plugin: skip_on_empty
+      source: name
+      method: process
+    -
+      plugin: callback
+      callable: txc_migration_prevent_duplicate_uname
+      source:
+        - name
+        - uid
+
+
+  langcode:
+    plugin: default_value
+    default_value: en
+
+  default_langcode:
+    plugin: default_value
+    default_value: 1
+
+  path:
+    plugin: default_value
+    default_value: "/user/[name]"  # Default pattern for user profile pages
+
+destination:
+  plugin: entity:user
+  overwrite_properties:
+    - name
+    - mail
+    - created
+    - changed
+    - access
+    - login
+    - status
+    - roles
+    - timezone
+    - init
+    - pass
+    - langcode
+    - default_langcode
+    - field_old_email
+    - field_old_uid
+    - field_old_uname
+
+dependencies: {  }

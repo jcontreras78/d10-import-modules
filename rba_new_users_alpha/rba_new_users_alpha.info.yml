@@ -1,0 +1,8 @@
+type: module
+name: RBA new users alpha
+description: 'RBA new users Alpha migration custom module'
+package: RBA
+core: 8.x
+core_version_requirement: ^8 || ^9 || ^10
+dependencies:
+  - drupal:migrate
