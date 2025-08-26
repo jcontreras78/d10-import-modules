@@ -1,0 +1,8 @@
+attendance_upload:
+  version: 1.x
+  js:
+    js/upload_webinar_attendance.js: {}
+  dependencies:
+    - core/jquery
+    - core/drupal
+    - core/drupal.ajax

@@ -1,0 +1,118 @@
+<?php
+
+/**
+ * @file
+ * Primary module hooks for txc_rba_utilities module.
+ */
+
+// Sanity check: Log and confirm the detected DB driver before executing any logic.
+use Drupal\Core\Database\Database;
+
+/**
+ * Ensures the anonymous user record (UID 0) exists.
+ */
+function txc_rba_utilities_ensure_anonymous_user() {
+  
+  // -- database update state key:
+  $update_key = '9001';
+  $state_key = 'txc_rba_utilities.install_' . $update_key ;
+  
+  $state = \Drupal::state();
+  
+  if ($state->get($state_key)) {
+    print 'Anonymous user creation skipped (already done). \n\n';
+    return t('Anonymous user creation skipped (already done).');
+  }
+
+  print " ------------------- ----------- --------------- ------------------------------ ------------------------------------\n";
+  print "  Module              Update ID   Type            State Key                       Description\n";
+  print " ------------------- ----------- --------------- ------------------------------ ------------------------------------\n";
+  print "  txc_rba_utilities   9001        custom          $state_key                      Running Database update for Anonymous user creation.\n";
+  print " ------------------- ----------- --------------- ------------------------------ ------------------------------------\n\n";
+  
+  $connection = Database::getConnection();
+
+  // Check if the anonymous user exists in either `users` or `users_field_data`.
+  $uid_exists_users = $connection->select('users', 'u')
+    ->fields('u', ['uid'])
+    ->condition('u.uid', 0)
+    ->execute()
+    ->fetchField();
+
+  $uid_exists_field_data = $connection->select('users_field_data', 'ufd')
+    ->fields('ufd', ['uid'])
+    ->condition('ufd.uid', 0)
+    ->execute()
+    ->fetchField();
+
+  // Remove existing anonymous user records if either table has UID 0.
+  if ($uid_exists_users !== FALSE || $uid_exists_field_data !== FALSE) {
+    $connection->delete('users_field_data')->condition('uid', 0)->execute();
+    $connection->delete('users')->condition('uid', 0)->execute();
+  }
+
+  // Re-insert UID 0 record if it was missing or deleted.
+  if ($uid_exists_users === FALSE) {
+    $uuid_service = \Drupal::service('uuid');
+    $uuid = $uuid_service->generate();
+    try {
+      /** @var \Drupal\Core\Database\Connection $connection */
+      $connection = \Drupal::database();
+      $connection_info = \Drupal\Core\Database\Database::getConnectionInfo('default')['default'];
+      $pdo = $connection_info['driver'] === 'mysql'
+        ? new \PDO("mysql:host={$connection_info['host']};dbname={$connection_info['database']}", $connection_info['username'], $connection_info['password'])
+        : null;
+      if (!$pdo) {
+        return;
+      }
+      $pdo->exec("SET FOREIGN_KEY_CHECKS=0");
+      $pdo->exec("SET SESSION sql_mode='NO_AUTO_VALUE_ON_ZERO'");
+      $insert_sql = "INSERT INTO `users` (`uid`, `uuid`, `langcode`) VALUES (0, '{$uuid}', 'en')";
+      $affected = $pdo->exec($insert_sql);
+      $pdo->exec("SET SESSION sql_mode=''");
+      $pdo->exec("SET FOREIGN_KEY_CHECKS=1");
+    }
+    catch (\Exception $e) {
+      \Drupal::logger('txc_rba_utilities')->error('Failed to insert UID 0: @msg', ['@msg' => $e->getMessage()]);
+    }
+  }
+
+  $uid_exists_field_data = $connection->select('users_field_data', 'ufd')
+    ->fields('ufd', ['uid'])
+    ->condition('ufd.uid', 0)
+    ->execute()
+    ->fetchField();
+
+  if ($uid_exists_field_data === FALSE) {
+    $time = \Drupal::time()->getRequestTime();
+    $connection->query('INSERT INTO `users_field_data` (`uid`, `langcode`, `preferred_langcode`, `preferred_admin_langcode`, `name`, `pass`, `mail`, `timezone`, `status`, `created`, `changed`, `access`, `login`, `init`, `default_langcode`) VALUES (:uid, :langcode, :preferred_langcode, :preferred_admin_langcode, :name, :pass, :mail, :timezone, :status, :created, :changed, :access, :login, :init, :default_langcode)', [
+      ':uid' => 0,
+      ':langcode' => 'en',
+      ':preferred_langcode' => 'en',
+      ':preferred_admin_langcode' => NULL,
+      ':name' => '',
+      ':pass' => NULL,
+      ':mail' => NULL,
+      ':timezone' => NULL,
+      ':status' => 0,
+      ':created' => $time,
+      ':changed' => $time,
+      ':access' => $time,
+      ':login' => 0,
+      ':init' => '',
+      ':default_langcode' => 1,
+    ]);
+  }
+
+  $state->set($state_key, TRUE);
+
+  print "Anonymous user record (UID 0) has been verified or recreated. \n\n";
+  return t('Anonymous user record (UID 0) has been verified or recreated.');
+}
+
+/**
+ * Implements hook_install().
+ */
+function txc_rba_utilities_install() {
+  txc_rba_utilities_ensure_anonymous_user();
+}

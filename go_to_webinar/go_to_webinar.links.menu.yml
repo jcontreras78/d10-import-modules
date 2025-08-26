@@ -1,0 +1,36 @@
+go_to_webinar.admin_menu:
+  title: 'Webinar Attendance'
+  description: 'Manage webinar attendance and uploads.'
+  parent: system.admin_config
+  route_name: go_to_webinar.manage_attendance
+  weight: 100
+  menu_name: admin
+  permissions:
+    - administer go to webinar
+
+go_to_webinar.upload_menu:
+  title: 'Upload Attendance'
+  description: 'Upload a new webinar attendance file.'
+  parent: go_to_webinar.admin_menu
+  route_name: go_to_webinar.upload_form
+  weight: 101
+  menu_name: admin
+  permissions:
+    - administer go to webinar
+
+go_to_webinar.settings_link:
+  title: 'GoToWebinar Settings'
+  description: 'Configure GoToWebinar API credentials.'
+  parent: system.admin_config_services
+  route_name: go_to_webinar.settings
+  weight: 100
+  menu_name: admin
+  permissions:
+    - administer go to webinar
+
+go_to_webinar.import_attendance_menu:
+  title: 'Webinar Attendance Import'
+  description: 'Import webinar attendance CSV and create quiz results.'
+  parent: system.admin_reports
+  route_name: go_to_webinar.import_attendance
+  weight: 100

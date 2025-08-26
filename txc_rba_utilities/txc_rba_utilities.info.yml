@@ -1,0 +1,8 @@
+name: 'txc_rba_utilities'
+type: module
+description: 'Utilities for RBA integration, including GoToWebinar authentication.'
+package: Custom
+core_version_requirement: ^10 || ^11
+autoload:
+  psr-4:
+    Drupal\txc_rba_utilities\: src/

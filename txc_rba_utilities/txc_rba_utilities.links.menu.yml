@@ -1,0 +1,6 @@
+txc_rba_utilities.settings:
+  title: 'GoToWebinar Settings'
+  description: 'Configure the GoToWebinar integration'
+  parent: system.admin_config_services
+  route_name: txc_rba_utilities.settings
+  weight: 0

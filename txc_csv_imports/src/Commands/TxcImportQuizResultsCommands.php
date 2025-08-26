@@ -22,6 +22,16 @@ class TxcImportQuizResultsCommands extends DrushCommands {
   protected $loggedMissingQuizzes = [];
   protected $missingQuizzesPath = DRUPAL_ROOT . '/../D7_exports/quiz-results-skipped/missing-quizes.csv';
   protected $missingUsersPath = DRUPAL_ROOT . '/../D7_exports/quiz-results-skipped/missing_users.csv';
+  /**
+   * Track which missing quiz types have already been logged.
+   */
+  protected $loggedMissingQuizTypes = [];
+  protected $missingQuizTypesPath = DRUPAL_ROOT . '/../D7_exports/quiz-results-skipped/missing_quiz_types.csv';
+
+  /**
+   * Cache of available quiz types.
+   */
+  protected $availableQuizTypes = [];
 
   /**
    * Import statistics.
@@ -116,6 +126,9 @@ class TxcImportQuizResultsCommands extends DrushCommands {
     $this->ensureD7QuizResultField();
     $this->ensureQuizIdField();
 
+    // Cache all available quiz types.
+    $this->availableQuizTypes = array_keys(\Drupal::entityTypeManager()->getStorage('quiz_result_type')->loadMultiple());
+
     // Remove any orphaned quiz_result records pointing to non-existent quizzes.
     \Drupal::logger('txc_csv_imports')->notice('Cleaning up orphaned quiz_result records...');
     \Drupal::database()->query("
@@ -188,6 +201,9 @@ class TxcImportQuizResultsCommands extends DrushCommands {
       }
       if (file_exists($this->missingQuizzesPath)) {
         unlink($this->missingQuizzesPath);
+      }
+      if (file_exists($this->missingQuizTypesPath)) {
+        unlink($this->missingQuizTypesPath);
       }
     }
 
@@ -387,103 +403,103 @@ class TxcImportQuizResultsCommands extends DrushCommands {
     }
   }
 
-  /**
-   * Creates a field if it does not exist.
-   */
-  private function createField($entity_type, $bundle, $field_name, $type) {
-    $field_storage_type = ($type === 'bigint' || $type === 'decimal') ? 'integer' : 'string';
-    $field_storage_settings = ($type === 'bigint') ? ['size' => 'big'] : ['max_length' => 32];
+  // /**
+  //  * Creates a field if it does not exist.
+  //  */
+  // private function createField($entity_type, $bundle, $field_name, $type) {
+  //   $field_storage_type = ($type === 'bigint' || $type === 'decimal') ? 'integer' : 'string';
+  //   $field_storage_settings = ($type === 'bigint') ? ['size' => 'big'] : ['max_length' => 32];
 
-    if (!FieldStorageConfig::load("$entity_type.$field_name")) {
-      FieldStorageConfig::create([
-        'field_name' => $field_name,
-        'entity_type' => $entity_type,
-        'type' => $field_storage_type,
-        'settings' => $field_storage_settings,
-        'cardinality' => ($field_name === 'field_state_member_number') ? -1 : 1,
-        'translatable' => FALSE,
-        'locked' => FALSE,
-      ])->save();
-    }
+  //   if (!FieldStorageConfig::load("$entity_type.$field_name")) {
+  //     FieldStorageConfig::create([
+  //       'field_name' => $field_name,
+  //       'entity_type' => $entity_type,
+  //       'type' => $field_storage_type,
+  //       'settings' => $field_storage_settings,
+  //       'cardinality' => ($field_name === 'field_state_member_number') ? -1 : 1,
+  //       'translatable' => FALSE,
+  //       'locked' => FALSE,
+  //     ])->save();
+  //   }
 
-    if (!FieldConfig::loadByName($entity_type, $bundle, $field_name)) {
-      FieldConfig::create([
-        'field_name' => $field_name,
-        'entity_type' => $entity_type,
-        'bundle' => $bundle,
-        'label' => ucfirst(str_replace('_', ' ', $field_name)),
-        'description' => 'Automatically created field.',
-        'required' => FALSE,
-        'settings' => [],
-      ])->save();
-    }
+  //   if (!FieldConfig::loadByName($entity_type, $bundle, $field_name)) {
+  //     FieldConfig::create([
+  //       'field_name' => $field_name,
+  //       'entity_type' => $entity_type,
+  //       'bundle' => $bundle,
+  //       'label' => ucfirst(str_replace('_', ' ', $field_name)),
+  //       'description' => 'Automatically created field.',
+  //       'required' => FALSE,
+  //       'settings' => [],
+  //     ])->save();
+  //   }
 
-    \Drupal::logger('txc_csv_imports')->notice("Field '$field_name' created and assigned to '$bundle'.");
-  }
+  //   \Drupal::logger('txc_csv_imports')->notice("Field '$field_name' created and assigned to '$bundle'.");
+  // }
 
   /**
    * Updates a database column's type **ONLY IF it's incorrect**.
    */
-  private function updateDatabaseColumnTypeIfIncorrect($table, $column, $expected_type) {
+  // private function updateDatabaseColumnTypeIfIncorrect($table, $column, $expected_type) {
 
-    $output = new ConsoleOutput();
+  //   $output = new ConsoleOutput();
 
-    $mapping = [
-      'bigint' => 'BIGINT(30)',
-      'string' => 'VARCHAR(255)',
-      'decimal' => 'DECIMAL(10,2)',
-    ];
+  //   $mapping = [
+  //     'bigint' => 'BIGINT(30)',
+  //     'string' => 'VARCHAR(255)',
+  //     'decimal' => 'DECIMAL(10,2)',
+  //   ];
 
-    try {
-      // Check current column type.
-      $query = \Drupal::database()->query("
-        SELECT DATA_TYPE, CHARACTER_MAXIMUM_LENGTH
-        FROM information_schema.columns
-        WHERE table_name = :table AND COLUMN_NAME = :column
-      ", [
-        ':table' => $table,
-        ':column' => $column,
-      ]);
+  //   try {
+  //     // Check current column type.
+  //     $query = \Drupal::database()->query("
+  //       SELECT DATA_TYPE, CHARACTER_MAXIMUM_LENGTH
+  //       FROM information_schema.columns
+  //       WHERE table_name = :table AND COLUMN_NAME = :column
+  //     ", [
+  //       ':table' => $table,
+  //       ':column' => $column,
+  //     ]);
 
-      $result = $query->fetchAssoc();
+  //     $result = $query->fetchAssoc();
 
-      if (!$result) {
-        \Drupal::logger('txc_csv_imports')->warning("Column '$column' does not exist in table '$table'.");
-        $output->writeln("<comment>Column '$column' does not exist in table '$table'.</comment>");
-        return false;
-      }
+  //     if (!$result) {
+  //       \Drupal::logger('txc_csv_imports')->warning("Column '$column' does not exist in table '$table'.");
+  //       $output->writeln("<comment>Column '$column' does not exist in table '$table'.</comment>");
+  //       return false;
+  //     }
 
-      $current_type = strtolower($result['DATA_TYPE']);
-      $current_length = $result['CHARACTER_MAXIMUM_LENGTH'];
+  //     $current_type = strtolower($result['DATA_TYPE']);
+  //     $current_length = $result['CHARACTER_MAXIMUM_LENGTH'];
 
-      // Only update if incorrect
-      $shouldUpdate = false;
-      $newType = '';
+  //     // Only update if incorrect
+  //     $shouldUpdate = false;
+  //     $newType = '';
 
-      if ($expected_type === 'bigint' && $current_type !== 'bigint') {
-        $shouldUpdate = true;
-        $newType = 'BIGINT(30)';
-      } elseif ($expected_type === 'string' && ($current_type !== 'varchar' || $current_length < 255)) {
-        $shouldUpdate = true;
-        $newType = 'VARCHAR(255)';
-      } elseif ($expected_type === 'decimal' && $current_type !== 'decimal') {
-        $shouldUpdate = true;
-        $newType = 'DECIMAL(10,2)';
-      }
+  //     if ($expected_type === 'bigint' && $current_type !== 'bigint') {
+  //       $shouldUpdate = true;
+  //       $newType = 'BIGINT(30)';
+  //     } elseif ($expected_type === 'string' && ($current_type !== 'varchar' || $current_length < 255)) {
+  //       $shouldUpdate = true;
+  //       $newType = 'VARCHAR(255)';
+  //     } elseif ($expected_type === 'decimal' && $current_type !== 'decimal') {
+  //       $shouldUpdate = true;
+  //       $newType = 'DECIMAL(10,2)';
+  //     }
 
-      if ($shouldUpdate) {
-        // \Drupal::logger('txc_csv_imports')->notice("Updating field '$column' in table '$table' from $current_type($current_length) to $newType.");
-        $output->writeln("<info>Updating field '$column' in table '$table' from $current_type($current_length) to $newType.</info>");
-        \Drupal::database()->query("ALTER TABLE $table MODIFY COLUMN $column $newType");
-        return true;
-      }
-    } catch (\Exception $e) {
-      \Drupal::logger('txc_csv_imports')->error("Failed to update database column '$column' in table '$table': " . $e->getMessage());
-      $output->writeln("<error>Failed to update database column '$column' in table '$table': " . $e->getMessage() . "</error>");
-    }
+  //     if ($shouldUpdate) {
+  //       // \Drupal::logger('txc_csv_imports')->notice("Updating field '$column' in table '$table' from $current_type($current_length) to $newType.");
+  //       $output->writeln("<info>Updating field '$column' in table '$table' from $current_type($current_length) to $newType.</info>");
+  //       \Drupal::database()->query("ALTER TABLE $table MODIFY COLUMN $column $newType");
+  //       return true;
+  //     }
+  //   } catch (\Exception $e) {
+  //     \Drupal::logger('txc_csv_imports')->error("Failed to update database column '$column' in table '$table': " . $e->getMessage());
+  //     $output->writeln("<error>Failed to update database column '$column' in table '$table': " . $e->getMessage() . "</error>");
+  //   }
 
-    return false;
-  }
+  //   return false;
+  // }
 
   /**
    * Processes a single CSV file with a progress bar.
@@ -604,18 +620,58 @@ class TxcImportQuizResultsCommands extends DrushCommands {
    * Processes each row of the CSV and creates quiz_result entities.
    */
   private function processRow(array $data, $errorRecords, $noUpdate, $forceUpdate, $skippedLogPath = null) {
-    // The incoming CSV’s “Quiz ID” is the old D7 quiz ID.
-    $oldQuizId  = $data['quiz_id'] ?? NULL;
-    $quizTitle  = $data['quiz_title'] ?? '';
+    // Extract quiz type values first.
+    $typeKey     = $data['type_key'] ?? NULL;
+    $typeLabel   = $data['type_label'] ?? NULL;
 
-    // Attempt to find the Quiz entity by its D7 content ID.
+    // Normalize legacy_result to quiz_result and skip webinar_result entirely
+    if ($typeKey === 'legacy_result') {
+      $typeKey = 'quiz_result';
+    }
+
+    if ($typeKey === 'webinar_result') {
+      $this->skipped++;
+      $reason = "Skipping import for quiz type 'webinar_result'";
+      $this->printRowStatus('skipped', $reason);
+      $this->logMissingQuizType($typeKey, $typeLabel ?? '');
+      return;
+    }
+    
+    $oldQuizId   = $data['quiz_id'] ?? NULL;
+    $quizTitle   = $data['quiz_title'] ?? '';
+    $userId      = $data['user_id'] ?? NULL;
+    $score       = isset($data['score']) ? (int) $data['score'] : NULL;
+    $evaluated   = isset($data['is_evaluated']) ? (bool) $data['is_evaluated'] : FALSE;
+    $timeStart   = isset($data['time_start']) ? strtotime($data['time_start']) : NULL;
+    $timeEnd     = isset($data['time_end']) ? strtotime($data['time_end']) : NULL;
+    $resultId    = isset($data['result_id']) ? (int) $data['result_id'] : NULL;
+
+    // Validate required fields: quiz type key.
+    if (!$typeKey) {
+      $this->skipped++;
+      $reason = 'Missing quiz type key';
+      $this->printRowStatus('skipped', $reason);
+      $this->logMissingQuizType($typeKey, $typeLabel ?? '');
+      return;
+    }
+
+    // Check if quiz type exists
+    if (!in_array($typeKey, $this->availableQuizTypes)) {
+      $this->skipped++;
+      $reason = "Quiz type '{$typeKey}' does not exist.";
+      $this->printRowStatus('skipped', $reason);
+      $this->logMissingQuizType($typeKey, $typeLabel ?? '');
+      return;
+    }
+
+    // After passing quiz type checks, try to find the Quiz entity by its D7 content ID.
     $matches = \Drupal::entityTypeManager()->getStorage('quiz')->loadByProperties(['field_old_website_content_id' => $oldQuizId]);
 
     if (empty($matches)) {
       $this->skipped++;
       $reason = "Quiz entity not found for D7 ID {$oldQuizId}";
       $this->printRowStatus('skipped', $reason);
-      $this->logMissingQuiz($oldQuizId, $quizTitle);
+      $this->logMissingQuiz($oldQuizId, $quizTitle, $typeKey);
       return;
     }
 
@@ -627,7 +683,6 @@ class TxcImportQuizResultsCommands extends DrushCommands {
       }
       // Additional validation: make sure the QuizResult will not break views.
       // Prevent fatal error when getOwner() returns null.
-      $userId = $data['user_id'] ?? NULL;
       if (!$userId || !is_numeric($userId) || $userId == 0) {
         $this->skipped++;
         $reason = "Invalid or missing user ID.";
@@ -655,21 +710,11 @@ class TxcImportQuizResultsCommands extends DrushCommands {
       $this->skipped++;
       $reason = "Found quiz by old ID {$oldQuizId} but failed to load a valid revisionable quiz entity. Reason: {$e->getMessage()}";
       $this->printRowStatus('skipped', $reason);
-      $this->logMissingQuiz($oldQuizId, $quizTitle);
+      $this->logMissingQuiz($oldQuizId, $quizTitle, $typeKey);
       return;
     }
 
-    // Extract CSV values
-    $typeKey     = $data['type_key'] ?? NULL;
-    $userId      = $data['user_id'] ?? NULL;
-    $score       = isset($data['score']) ? (int) $data['score'] : NULL;
-    $evaluated   = isset($data['is_evaluated']) ? (bool) $data['is_evaluated'] : FALSE;
-    $timeStart   = isset($data['time_start']) ? strtotime($data['time_start']) : NULL;
-    $timeEnd     = isset($data['time_end']) ? strtotime($data['time_end']) : NULL;
-    $resultId    = isset($data['result_id']) ? (int) $data['result_id'] : NULL;
-
-    // Validate required fields
-    if (!$typeKey || !$userId || !$quizId || $score === NULL || $timeStart === NULL) {
+    if (!$userId || !$quizId || $score === NULL || $timeStart === NULL) {
       $this->skipped++;
       $reason = 'Missing required quiz_result data';
       $this->printRowStatus('skipped', $reason);
@@ -702,7 +747,7 @@ class TxcImportQuizResultsCommands extends DrushCommands {
       $this->skipped++;
       $reason = "No quiz revisions found for quiz ID {$quizEntity->id()} (old ID {$oldQuizId})";
       $this->printRowStatus('skipped', $reason);
-      $this->logMissingQuiz($oldQuizId, $quizTitle);
+      $this->logMissingQuiz($oldQuizId, $quizTitle, $typeKey);
       return;
     }
     $latestRevisionId = end($revisions);
@@ -792,7 +837,7 @@ class TxcImportQuizResultsCommands extends DrushCommands {
   /**
    * Log missing quiz (only once per quiz ID) to a dedicated CSV.
    */
-  private function logMissingQuiz($quizId, $quizTitle = '') {
+  private function logMissingQuiz($quizId, $quizTitle = '', $quizType = '') {
     if (in_array($quizId, $this->loggedMissingQuizzes)) {
       return;
     }
@@ -806,9 +851,9 @@ class TxcImportQuizResultsCommands extends DrushCommands {
     $handle = fopen($path, 'a');
     if ($handle !== FALSE) {
       if ($is_new_file) {
-        fputcsv($handle, ['Old Quiz ID', 'Quiz Title'], ';');
+        fputcsv($handle, ['Old Quiz ID', 'Type', 'Title'], ';');
       }
-      fputcsv($handle, [$quizId, $quizTitle], ';');
+      fputcsv($handle, [$quizId, $quizType, $quizTitle], ';');
       fclose($handle);
     }
   }
@@ -838,6 +883,30 @@ class TxcImportQuizResultsCommands extends DrushCommands {
     }
   }
 
+
+  /**
+   * Log missing quiz type (only once per type key) to a dedicated CSV.
+   */
+  private function logMissingQuizType($typeKey, $typeLabel = '') {
+    if (in_array($typeKey, $this->loggedMissingQuizTypes)) {
+      return;
+    }
+    $this->loggedMissingQuizTypes[] = $typeKey;
+    $path = $this->missingQuizTypesPath;
+    $dir = dirname($path);
+    if (!is_dir($dir)) {
+      mkdir($dir, 0775, TRUE);
+    }
+    $is_new_file = !file_exists($path);
+    $handle = fopen($path, 'a');
+    if ($handle !== FALSE) {
+      if ($is_new_file) {
+        fputcsv($handle, ['Missing Quiz Type Key', 'Type Label'], ';');
+      }
+      fputcsv($handle, [$typeKey, $typeLabel], ';');
+      fclose($handle);
+    }
+  }
 
   private function loadErrorRecords($errorDirectory) {
     $errors = [];

@@ -1,0 +1,15 @@
+services:
+  go_to_webinar.api:
+    class: 'Drupal\go_to_webinar\Service\GoToWebinarService'
+    arguments: ['@http_client', '@logger.channel.go_to_webinar']
+    tags:
+      - { name: default }
+
+  logger.channel.go_to_webinar:
+    class: Drupal\Core\Logger\LoggerChannel
+    factory: 'logger.factory:get'
+    arguments: ['go_to_webinar']
+
+  go_to_webinar.result_storage:
+    class: 'Drupal\go_to_webinar\Service\WebinarResultStorageService'
+    arguments: ['@logger.factory']

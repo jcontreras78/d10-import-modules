@@ -1,0 +1,55 @@
+go_to_webinar.manage_attendance:
+  path: '/admin/go-to-webinar/manage-attendance'
+  defaults:
+    _controller: '\Drupal\go_to_webinar\Controller\ManageAttendanceController::manage'
+    _title: 'Manage Webinar Attendance'
+  requirements:
+    _permission: 'administer go to webinar'
+
+go_to_webinar.approve_batch:
+  path: '/admin/go-to-webinar/approve-batch'
+  defaults:
+    _controller: '\Drupal\go_to_webinar\Controller\ApproveBatchController::approve'
+    _title: 'Approve Batch'
+  requirements:
+    _permission: 'administer go to webinar'
+
+go_to_webinar.get_attendance_ajax:
+  path: '/go-to-webinar/attendance/ajax'
+  defaults:
+    _controller: '\Drupal\go_to_webinar\Controller\AttendanceAjaxController::getAttendance'
+    _format: 'json'
+  requirements:
+    _permission: 'access content'
+
+go_to_webinar.upload_handler:
+  path: '/go-to-webinar/upload-handler'
+  defaults:
+    _controller: '\Drupal\go_to_webinar\Controller\UploadHandlerController::handle'
+  requirements:
+    _permission: 'administer go to webinar'
+  methods: [POST]
+
+go_to_webinar.upload_form:
+  path: '/admin/go-to-webinar/upload'
+  defaults:
+    _form: '\Drupal\go_to_webinar\Form\WebinarUploadForm'
+    _title: 'Upload Webinar Attendance'
+  requirements:
+    _permission: 'administer go to webinar'
+
+# go_to_webinar.settings:
+#   path: '/admin/config/go-to-webinar/settings'
+#   defaults:
+#     _form: '\Drupal\go_to_webinar\Form\GoToWebinarSettingsForm'
+#     _title: 'GoToWebinar Settings'
+#   requirements:
+#     _permission: 'administer go to webinar'
+
+go_to_webinar.import_attendance:
+  path: '/admin/reports/webinar-import'
+  defaults:
+    _form: '\Drupal\go_to_webinar\Form\WebinarBatchImportForm'
+    _title: 'Webinar Attendance Import'
+  requirements:
+    _permission: 'administer site configuration'

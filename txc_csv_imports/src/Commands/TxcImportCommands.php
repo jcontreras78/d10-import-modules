@@ -27,7 +27,7 @@ class TxcImportCommands extends DrushCommands {
 
     // If no profile type is provided, prompt the user to choose one.
     if (!$profile_type) {
-      $choices = ['contact-info', 'memberships', 'quiz-results'];
+      $choices = ['contact-info', 'memberships', 'quiz-results', 'users'];
       $selected = $this->io()->choice('Please select a profile type', $choices, 'contact-info');
       // Convert numeric selection to option text.
       if (is_numeric($selected)) {
@@ -211,7 +211,44 @@ class TxcImportCommands extends DrushCommands {
       return;
     }
 
-    $valid_types = "'contact-info', 'memberships'";
+    if ($profile_type === 'users') {
+      // 1. Count total users in users_field_data
+      $total_users = $database->select('users_field_data', 'u')
+        ->countQuery()
+        ->execute()
+        ->fetchField();
+
+      // 2. Load and count rows from ../D7_exports/users/d7_users_export.csv
+      $csv_file = DRUPAL_ROOT . '/../D7_exports/users/d7_users_export.csv';
+      $csv_rows = 0;
+      if (file_exists($csv_file)) {
+        $handle = fopen($csv_file, 'r');
+        // Assume ; delimiter, skip header
+        if ($handle !== FALSE) {
+          $header = fgetcsv($handle, 0, ';');
+          while (fgetcsv($handle, 0, ';')) {
+            $csv_rows++;
+          }
+          fclose($handle);
+        }
+      }
+
+      // 3. Subtract to compute remaining users
+      $remaining_users = max(0, $csv_rows - $total_users);
+
+      // 4. Print all three metrics with aligned labels
+      $this->output()->writeln('');
+      $this->output()->writeln('<info>Import Status for Users</info>');
+      $this->output()->writeln(str_repeat('-', 50));
+      $this->output()->writeln(str_pad('Total Users in System', 36) . ' | ' . $total_users);
+      $this->output()->writeln(str_pad('Total Users in CSV File', 36) . ' | ' . $csv_rows);
+      $this->output()->writeln(str_pad('Remaining Users to Import', 36) . ' | ' . $remaining_users);
+      $this->output()->writeln(str_repeat('-', 50));
+      $this->logger()->success("Users import status check completed.");
+      return;
+    }
+
+    $valid_types = "'contact-info', 'memberships', 'quiz-results', 'users'";
     $this->logger()->error("Invalid profile type: $profile_type. Valid options are: $valid_types.");
     return;
   }

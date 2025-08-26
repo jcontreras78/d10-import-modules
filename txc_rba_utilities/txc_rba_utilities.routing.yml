@@ -1,0 +1,39 @@
+txc_rba_utilities.authenticate:
+  path: '/txc-rba-util/authenticate'
+  defaults:
+    _controller: '\Drupal\txc_rba_utilities\Controller\AuthenticationController::authenticate'
+    _title: 'Authenticate with GoToWebinar'
+  requirements:
+    _permission: 'access content'
+
+txc_rba_utilities.refresh_token:
+  path: '/txc-rba-util/refresh-token'
+  defaults:
+    _controller: '\Drupal\txc_rba_utilities\Controller\AuthenticationController::refreshToken'
+    _title: 'Refresh Token'
+  requirements:
+    _permission: 'access content'
+
+txc_rba_utilities.manual_token_refresh:
+  path: '/txc-rba-util/manual-token-refresh'
+  defaults:
+    _controller: '\Drupal\txc_rba_utilities\Controller\AuthenticationController::manualTokenRefresh'
+    _title: 'Manual Token Refresh'
+  requirements:
+    _permission: 'access content'
+
+txc_rba_utilities.settings:
+  path: '/admin/config/services/gotowebinar'
+  defaults:
+    _form: '\Drupal\txc_rba_utilities\Form\GotoWebinarSettingsForm'
+    _title: 'GoToWebinar Settings'
+  requirements:
+    _permission: 'administer site configuration'
+
+txc_rba_utilities.redirect_to_auth:
+  path: '/txc-rba-util/auth-redirect'
+  defaults:
+    _controller: '\Drupal\txc_rba_utilities\Controller\AuthenticationController::redirectToGotoAuth'
+    _title: 'Redirect to GoToWebinar Auth'
+  requirements:
+    _permission: 'administer site configuration'
