@@ -270,22 +270,20 @@ class TxcImportCommands extends DrushCommands {
     }
   }
 
-  /**
+  /*
    * Removes all quiz results and resets the auto-increment.
-   *
-   * @command txc-import:quiz-results-clear
-   * @aliases txc-import-quiz-results-clear
+   * Command disabled intentionally; annotation removed to prevent registration.
    */
   public function clearQuizResults() {
+    // Disabled for safety. Original implementation retained below for reference.
+    $this->logger()->warning('The quiz results clear command has been disabled for safety.');
+
+    /*
     $connection = \Drupal::database();
     $schema = $connection->schema();
-
-    // List of tables to truncate.
     $tables = [
       'quiz_result',
       'quiz_result__field_attended',
-      'quiz_result__field_d7_quiz_result_id',
-      'quiz_result__quiz_id',
       'quiz_result__field_certificate_sent_',
       'quiz_result__field_d7_quiz_result_id',
       'quiz_result__field_entry_type',
@@ -302,6 +300,7 @@ class TxcImportCommands extends DrushCommands {
       'quiz_result__field_webinar_survey_question',
       'quiz_result__field_webinar_user_answer',
       'quiz_result__field_webinar_user_question',
+      'quiz_result__quiz_id',
       'quiz_result_answer',
       'quiz_result_answer__long_answer',
       'quiz_result_answer__matching_user_answer',
@@ -309,12 +308,12 @@ class TxcImportCommands extends DrushCommands {
       'quiz_result_answer__short_answer',
       'quiz_result_answer__truefalse_answer',
     ];
-
+    $autoIncrementTables = ['quiz_result', 'quiz_result_answer'];
     foreach ($tables as $table) {
       if ($schema->tableExists($table)) {
         $connection->truncate($table)->execute();
         $this->logger()->notice("Cleared table: {$table}");
-        if ($table === 'quiz_result') {
+        if (in_array($table, $autoIncrementTables, TRUE)) {
           $connection->query("ALTER TABLE {$table} AUTO_INCREMENT = 1");
         }
       }
@@ -322,8 +321,8 @@ class TxcImportCommands extends DrushCommands {
         $this->logger()->warning("Table does not exist: {$table}");
       }
     }
-
     $this->logger()->success('Cleared all quiz result related tables and reset sequence.');
+    */
   }
 
   /**

@@ -25,6 +25,8 @@ class TxcImportContactInfo extends DrushCommands {
   protected $skippedProfiles = 0;
   protected $duplicate = 0;
   protected $removeExtras = 0;
+  protected $errorProfiles = 0;
+  protected array $skipReasons = [];
 
   public function __construct() {
     // $this->membershipCommands = new TxcImportMembershipsCommands(\Drupal::service('entity_type.manager'));
@@ -83,7 +85,7 @@ class TxcImportContactInfo extends DrushCommands {
     // NEW: Initialize or clear duplicate tracking table.
     $this->initDuplicateTable();
 
-    $csv_directory = DRUPAL_ROOT . '/../d7_contact_profiles';
+    $csv_directory = DRUPAL_ROOT . '/../D7_exports/contact-profiles';
 
     // Check if the directory exists.
     if (!file_exists($csv_directory) || !is_dir($csv_directory)) {
@@ -205,6 +207,12 @@ class TxcImportContactInfo extends DrushCommands {
     $skipRows = ($continue && $lastProcessed !== NULL);
 
     static $counter = 0;
+    $skippedDirectory = DRUPAL_ROOT . '/../D7_exports/skipped/contact-information';
+    $this->ensureDirectory($skippedDirectory);
+    $skippedLogPath = $skippedDirectory . '/' . basename($file_path) . '.skipped.csv';
+    if (!$continue && file_exists($skippedLogPath)) {
+      unlink($skippedLogPath);
+    }
 
     while (($row = fgetcsv($handle, 0, ';', '"')) !== FALSE) {
 
@@ -239,7 +247,7 @@ class TxcImportContactInfo extends DrushCommands {
         $this->output->writeln("\n\033[35m  >>>>>>>> No Existing profiles on file: " . $file_path . "\033[0m\n");
       }
 
-      $this->processCsvRow($existingProfiles, $row_data, $file_path, $noUpdate, $forceUpdate);
+      $this->processCsvRow($existingProfiles, $row_data, $file_path, $noUpdate, $forceUpdate, $skippedLogPath);
       $fileProgress->advance();
     }
 
@@ -254,7 +262,7 @@ class TxcImportContactInfo extends DrushCommands {
   /**
    * Process an individual CSV row.
    */
-  protected function processCsvRow(array $existingProfiles, array $row, $file_path, $noUpdate, $forceUpdate) {
+  protected function processCsvRow(array $existingProfiles, array $row, $file_path, $noUpdate, $forceUpdate, string $skippedLogPath) {
 
     // ✅ Stop any running cron jobs before processing the row
     // $this->membershipCommands->stopRunningCrons();
@@ -282,13 +290,12 @@ class TxcImportContactInfo extends DrushCommands {
     $file_name = basename($file_path);
 
     $profile = false;
+    $profileChanged = NULL;
+    $csvChanged = $this->extractTimestamp($row);
 
     if (empty($profile_id) || empty($uid)) {
-      $this->logger()->error(
-        "\033[31mSkipping row: Missing PID or UID. [PID: " . ($profile_id ?: 'N/A') . ", UID: " . ($uid ?: 'N/A') . "]\033[0m"
-      ); // Display in red
-      $this->skippedProfiles++;
-      $this->printRowStatus('skipped', "Missing PID or UID");
+      $reason = sprintf('Missing PID or UID (PID: %s, UID: %s)', $profile_id ?: 'N/A', $uid ?: 'N/A');
+      $this->skipRow($skippedLogPath, $profile_id, $uid, $reason, $row, $csvChanged, $profileChanged);
       return;
     }
 
@@ -300,8 +307,8 @@ class TxcImportContactInfo extends DrushCommands {
     if (isset($existingProfiles[$profile_id])) {
       $this->duplicate++;
       if ($noUpdate) {
-        // $this->logger()->warning("\033[33mProfile ID: $profile_id already exists. Skipping due to --no-update flag.\033[0m");
-        // $this->printRowStatus('skipped', "Profile ID: $profile_id already exists. Skipping due to --no-update flag.");
+        $reason = sprintf('--no-update set; skipping update for profile %s', $profile_id);
+        $this->skipRow($skippedLogPath, $profile_id, $uid, $reason, $row, $csvChanged, $profileChanged);
         return;
       } else {
         // Load profile for updating.
@@ -309,9 +316,8 @@ class TxcImportContactInfo extends DrushCommands {
         $profile = $profile_storage->load($profile_id);
 
         if ($profile && $profile->bundle() !== 'contact_information') {
-          \Drupal::logger('txc_csv_imports')->error("Error: Profile ID $profile_id is not of type 'contact_information'. Skipping...");
-          $this->output->writeln("\033[31mError: Profile ID $profile_id is not of type 'contact_information'. Skipping...\033[0m");
-          $this->skippedProfiles++;
+          $reason = sprintf("Profile ID %s is not type 'contact_information'", $profile_id);
+          $this->skipRow($skippedLogPath, $profile_id, $uid, $reason, $row, $csvChanged, $profileChanged);
           return;
         }
       }
@@ -320,6 +326,18 @@ class TxcImportContactInfo extends DrushCommands {
     // - If update then check for changes:
 
     if ($profile && !$forceUpdate) {
+      if ($csvChanged !== NULL) {
+        $profileChanged = (int) $profile->getChangedTime();
+        if ($profileChanged > 0 && $profileChanged > $csvChanged) {
+          $reason = sprintf(
+            'Existing profile newer (%s) than CSV (%s)',
+            $this->formatTimestamp($profileChanged),
+            $this->formatTimestamp($csvChanged)
+          );
+          $this->skipRow($skippedLogPath, $profile_id, $uid, $reason, $row, $csvChanged, $profileChanged);
+          return;
+        }
+      }
       $changesDetected = false;
 
       // Retrieve field definitions dynamically.
@@ -371,8 +389,7 @@ class TxcImportContactInfo extends DrushCommands {
       }
 
       if (!$changesDetected) {
-        $this->printRowStatus('skipped', "Skipping update for Profile ID: $profile_id. No changes detected.");
-        $this->skippedProfiles++;
+        $this->printRowStatus('info', "No changes detected for Profile ID: $profile_id.");
         return;
       }
     }
@@ -394,9 +411,9 @@ class TxcImportContactInfo extends DrushCommands {
       // $this->output->writeln("Profile Not Found - Attempting Creation: Profile ID: " . $profileId . ", User ID: " . $user_id);
 
       if (!$user) {
+        $reason = sprintf('User %s not found for profile %s', $user_id ?: 'N/A', $profileId ?: 'N/A');
         \Drupal::logger('txc_csv_imports')->error("Skipping row: User with UID $user_id does not exist, on profile  $profileId");
-        $this->printRowStatus('skipped', " - Update, no user for User ID ($user_id) , on profile  $profileId");
-        $this->skippedProfiles++;
+        $this->skipRow($skippedLogPath, $profileId, $user_id, $reason, $row, $csvChanged, $profileChanged);
         return;
       }
 
@@ -503,25 +520,31 @@ class TxcImportContactInfo extends DrushCommands {
       $profile->save();
     } catch (\Exception $e) {
       $this->logger()->error("\033[31mFailed to save profile: " . $e->getMessage() . "\033[0m");
+      $this->errorProfiles++;
     }
   }
 
   // ✅ Function to display summary at the end.
   protected function displaySummary() {
+    $totalProcessed = $this->createdProfiles + $this->updatedProfiles + $this->skippedProfiles;
+    $combinedProcessed = $this->createdProfiles + $this->updatedProfiles;
     $this->output->writeln("\n\033[34mImport Summary\033[0m");
-    $this->output->writeln("\033[32mProfiles Created:  $this->createdProfiles\033[0m");
-    $this->output->writeln("\033[33mProfiles Updated:  $this->updatedProfiles\033[0m");
-    $this->output->writeln("\033[31mProfiles Skipped:  $this->skippedProfiles\033[0m");
-    $this->output->writeln("\033[31mProfiles record Found:  $this->duplicate\033[0m");
+    $this->output->writeln("\033[32mTotal processed: {$totalProcessed}\033[0m");
+    $this->output->writeln("\033[32mNew & Updated records:  {$combinedProcessed}\033[0m");
+    $this->output->writeln("\033[32mNew records:  {$this->createdProfiles}\033[0m");
+    $this->output->writeln("\033[33mUpdated records:  {$this->updatedProfiles}\033[0m");
+    $this->output->writeln("\033[33mSkipped:  {$this->skippedProfiles}\033[0m");
+    $this->output->writeln("\033[31mErrors:  {$this->errorProfiles}\033[0m");
 
-    // NEW: Query and display duplicate summary.
-    $connection = \Drupal::database();
-    $duplicate_count = $connection->select('txc_csv_import_duplicates', 't')
-      ->condition('is_duplicate', 1)
-      ->countQuery()
-      ->execute()
-      ->fetchField();
-    $this->output->writeln("\033[35mTotal Duplicates Found: $duplicate_count\033[0m");
+    $this->output->writeln("\n\033[34mSkipped Reasons:\033[0m");
+    if (empty($this->skipReasons)) {
+      $this->output->writeln(" - None");
+    }
+    else {
+      foreach ($this->skipReasons as $reason => $count) {
+        $this->output->writeln(sprintf(" - %d × %s", $count, $reason));
+      }
+    }
   }
 
   /**
@@ -704,6 +727,83 @@ class TxcImportContactInfo extends DrushCommands {
     }
   }
 
+  private function skipRow(?string $skippedLogPath, ?string $profileId, ?string $userId, string $reason, array $row, ?int $csvChanged, ?int $profileChanged, bool $record = TRUE): void {
+    $this->skippedProfiles++;
+    $this->recordSkipReason($reason);
+    $this->printRowStatus('skipped', $reason);
+    if ($record && $skippedLogPath) {
+      $this->logSkippedContact($skippedLogPath, $profileId, $userId, $reason, $csvChanged, $profileChanged, $row);
+    }
+  }
+
+  private function logSkippedContact(string $path, ?string $profileId, ?string $userId, string $reason, ?int $csvChanged, ?int $profileChanged, array $row): void {
+    $this->ensureDirectory(dirname($path));
+
+    $isNew = !file_exists($path);
+    $handle = fopen($path, 'a');
+    if ($handle === FALSE) {
+      return;
+    }
+
+    if ($isNew) {
+      fputcsv($handle, ['pid', 'uid', 'reason', 'csv_last_updated', 'profile_changed', 'raw_row'], ';');
+    }
+
+    $payload = json_encode($row);
+    if ($payload === FALSE) {
+      $payload = '';
+    }
+
+    fputcsv($handle, [
+      $profileId ?? '',
+      $userId ?? '',
+      $reason,
+      $this->formatTimestamp($csvChanged),
+      $this->formatTimestamp($profileChanged),
+      $payload,
+    ], ';');
+
+    fclose($handle);
+  }
+
+  private function ensureDirectory(string $directory): void {
+    if (!is_dir($directory)) {
+      mkdir($directory, 0775, TRUE);
+    }
+  }
+
+  private function formatTimestamp(?int $timestamp): string {
+    if (!$timestamp) {
+      return 'n/a';
+    }
+
+    return gmdate('Y-m-d H:i:s', $timestamp);
+  }
+
+  private function recordSkipReason(string $reason): void {
+    $normalized = $this->normalizeSkipReason($reason);
+    $this->skipReasons[$normalized] = ($this->skipReasons[$normalized] ?? 0) + 1;
+  }
+
+  private function normalizeSkipReason(string $reason): string {
+    $reason = trim($reason);
+    $patterns = [
+      'Missing PID or UID' => 'Missing PID or UID',
+      '--no-update set; skipping update' => 'Duplicate skipped (--no-update)',
+      'not type \'contact_information\'' => 'Profile type mismatch',
+      'Existing profile newer' => 'Existing profile newer than CSV',
+      'not found for profile' => 'User not found for profile',
+    ];
+
+    foreach ($patterns as $needle => $label) {
+      if (stripos($reason, $needle) !== FALSE) {
+        return $label;
+      }
+    }
+
+    return preg_replace('/\s+/', ' ', $reason);
+  }
+
   protected function printRowStatus(string $status, string $message = '') {
     switch ($status) {
       case 'new':
@@ -718,10 +818,10 @@ class TxcImportContactInfo extends DrushCommands {
         $color = "\033[31m"; // Red
         $statusText = "Skipped record";
         break;
-      default:
-        $color = "\033[0m"; // Reset color
-        $statusText = "Unknown status";
-        break;
+    default:
+      $color = "\033[0m"; // Reset color
+      $statusText = "Unknown status";
+      break;
     }
 
     if ($message) {
@@ -753,6 +853,34 @@ class TxcImportContactInfo extends DrushCommands {
     $existingProfiles = array_flip($result);
 
     return $existingProfiles;
+  }
+
+  /**
+   * Extract a best-guess timestamp from the CSV row.
+   */
+  protected function extractTimestamp(array $row): ?int {
+    $candidateKeys = [
+      'changed',
+      'updated',
+      'updated_at',
+      'modified',
+      'modified_at',
+      'last_updated',
+      'last updated',
+      'lastupdated',
+    ];
+
+    foreach ($row as $key => $value) {
+      $normalized = strtolower(trim((string) $key));
+      if (in_array($normalized, $candidateKeys, TRUE)) {
+        $timestamp = strtotime(trim((string) $value));
+        if ($timestamp !== FALSE) {
+          return $timestamp;
+        }
+      }
+    }
+
+    return NULL;
   }
 
 

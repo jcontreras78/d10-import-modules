@@ -1,0 +1,104 @@
+.go-to-webinar-row-pending {
+  background-color: #fff7e6;
+}
+
+.go-to-webinar-row-pending:hover {
+  background-color: #ffeabd;
+}
+
+.go-to-webinar-row-imported {
+  background-color: #e6f9ed;
+}
+
+.go-to-webinar-row-imported:hover {
+  background-color: #d4f2e0;
+}
+
+.go-to-webinar-row-error {
+  background-color: #fdecea;
+}
+
+.go-to-webinar-row-error:hover {
+  background-color: #f8d7da;
+}
+
+.go-to-webinar-status-pending {
+  color: #c47f00;
+  font-weight: bold;
+}
+
+.go-to-webinar-batch-table thead th {
+  position: sticky;
+  top: 0;
+  background: #f5f5f5;
+  z-index: 2;
+}
+
+.go-to-webinar-batch-table td:last-child {
+  text-align: right;
+}
+
+.go-to-webinar-actions-header {
+  text-align: right;
+}
+
+.go-to-webinar-row-actions {
+  text-align: right;
+}
+
+.go-to-webinar-batch-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  margin-bottom: 1rem;
+}
+
+.go-to-webinar-approve-disabled {
+  color: #777;
+  font-style: italic;
+}
+
+/* Temporarily hide the Approve & import batch action during development. */
+.go-to-webinar-approve-hidden {
+  display: none !important;
+}
+
+.go-to-webinar-bulk-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  margin: 0.75rem 0;
+  align-items: center;
+}
+
+.go-to-webinar-bulk-actions .go-to-webinar-add-attendee {
+  margin-right: auto;
+}
+
+.go-to-webinar-bulk-actions select {
+  min-width: 220px;
+}
+.go-to-webinar-attendee-actions {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.go-to-webinar-attendee-actions .go-to-webinar-attendee-delete {
+  margin-left: auto;
+}
+
+/* Hide the tableselect checkbox for debug rows and let the detail cell span. */
+.go-to-webinar-batch-table tr.go-to-webinar-row-debug td.select {
+  display: none;
+}
+.go-to-webinar-batch-table tr.go-to-webinar-row-debug td {
+  background: #fafafa;
+}
+.go-to-webinar-debug {
+  padding: 0.5rem 0.75rem 0.75rem;
+  color: #333;
+  text-align: left;
+  font-size: 11px;
+  font-family: monospace;
+}

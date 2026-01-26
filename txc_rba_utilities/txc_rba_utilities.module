@@ -7,6 +7,7 @@
 
 // Sanity check: Log and confirm the detected DB driver before executing any logic.
 use Drupal\Core\Database\Database;
+use Drupal\Core\Entity\EntityTypeInterface;
 
 /**
  * Ensures the anonymous user record (UID 0) exists.
@@ -115,4 +116,14 @@ function txc_rba_utilities_ensure_anonymous_user() {
  */
 function txc_rba_utilities_install() {
   txc_rba_utilities_ensure_anonymous_user();
+}
+
+/**
+ * Implements hook_entity_type_alter().
+ */
+function txc_rba_utilities_entity_type_alter(array &$entity_types) {
+  if (isset($entity_types['quiz_result'])) {
+    // Swap the content entity class with our subclass.
+    $entity_types['quiz_result']->setClass(\Drupal\txc_rba_utilities\Entity\QuizResult::class);
+  }
 }

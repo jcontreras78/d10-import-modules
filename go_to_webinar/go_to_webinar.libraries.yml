@@ -2,6 +2,11 @@ attendance_upload:
   version: 1.x
   js:
     js/upload_webinar_attendance.js: {}
+batch_review:
+  version: 1.x
+  css:
+    theme:
+      css/batch_review.css: {}
   dependencies:
     - core/jquery
     - core/drupal

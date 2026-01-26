@@ -1,0 +1,181 @@
+<?php
+
+/**
+ * @file
+ * Install hooks for go_to_webinar.
+ */
+
+/**
+ * Implements hook_install().
+ */
+function go_to_webinar_install() {
+  if (function_exists('go_to_webinar_ensure_batch_content_type')) {
+    go_to_webinar_ensure_batch_content_type();
+  }
+  if (function_exists('go_to_webinar_ensure_attendee_content_type')) {
+    go_to_webinar_ensure_attendee_content_type();
+  }
+}
+
+/**
+ * Implements hook_schema().
+ */
+function go_to_webinar_schema() {
+  return [
+    'go_to_webinar_attendee' => [
+      'description' => 'Stores staged attendee records for webinar attendance batches.',
+      'fields' => [
+        'id' => [
+          'type' => 'serial',
+          'unsigned' => TRUE,
+          'not null' => TRUE,
+        ],
+        'uuid' => [
+          'type' => 'varchar',
+          'length' => 128,
+          'not null' => FALSE,
+        ],
+        'batch_id' => [
+          'type' => 'int',
+          'unsigned' => TRUE,
+          'not null' => TRUE,
+          'description' => 'Referenced webinar_attendance_batch node ID.',
+        ],
+        'first_name' => [
+          'type' => 'varchar',
+          'length' => 255,
+          'not null' => FALSE,
+        ],
+        'last_name' => [
+          'type' => 'varchar',
+          'length' => 255,
+          'not null' => FALSE,
+        ],
+        'email' => [
+          'type' => 'varchar',
+          'length' => 255,
+          'not null' => TRUE,
+          'default' => '',
+        ],
+        'minutes' => [
+          'type' => 'int',
+          'not null' => TRUE,
+          'default' => 0,
+        ],
+        'score' => [
+          'type' => 'int',
+          'not null' => TRUE,
+          'default' => 0,
+        ],
+        'status' => [
+          'type' => 'varchar',
+          'length' => 32,
+          'not null' => TRUE,
+          'default' => 'pending',
+        ],
+        'user_uid' => [
+          'type' => 'int',
+          'unsigned' => TRUE,
+          'not null' => FALSE,
+        ],
+        'role' => [
+          'type' => 'varchar',
+          'length' => 64,
+          'not null' => FALSE,
+        ],
+        'registration_time' => [
+          'type' => 'int',
+          'not null' => FALSE,
+        ],
+        'time_start' => [
+          'type' => 'int',
+          'not null' => FALSE,
+        ],
+        'time_end' => [
+          'type' => 'int',
+          'not null' => FALSE,
+        ],
+        'raw_join_leave' => [
+          'type' => 'text',
+          'size' => 'big',
+          'not null' => FALSE,
+        ],
+        'interest_rating' => [
+          'type' => 'varchar',
+          'length' => 64,
+          'not null' => FALSE,
+        ],
+        'attended' => [
+          'type' => 'int',
+          'size' => 'tiny',
+          'not null' => TRUE,
+          'default' => 0,
+        ],
+        'unsubscribed' => [
+          'type' => 'int',
+          'size' => 'tiny',
+          'not null' => TRUE,
+          'default' => 0,
+        ],
+        'poll_questions' => [
+          'type' => 'text',
+          'size' => 'big',
+          'not null' => FALSE,
+        ],
+        'poll_answers' => [
+          'type' => 'text',
+          'size' => 'big',
+          'not null' => FALSE,
+        ],
+        'poll_data' => [
+          'type' => 'text',
+          'size' => 'big',
+          'not null' => FALSE,
+        ],
+        'webinar_questions' => [
+          'type' => 'text',
+          'size' => 'big',
+          'not null' => FALSE,
+        ],
+        'webinar_answers' => [
+          'type' => 'text',
+          'size' => 'big',
+          'not null' => FALSE,
+        ],
+        'survey_questions' => [
+          'type' => 'text',
+          'size' => 'big',
+          'not null' => FALSE,
+        ],
+        'survey_answers' => [
+          'type' => 'text',
+          'size' => 'big',
+          'not null' => FALSE,
+        ],
+        'quiz_result_id' => [
+          'type' => 'int',
+          'unsigned' => TRUE,
+          'not null' => FALSE,
+        ],
+        'created' => [
+          'type' => 'int',
+          'not null' => TRUE,
+          'default' => 0,
+        ],
+        'changed' => [
+          'type' => 'int',
+          'not null' => TRUE,
+          'default' => 0,
+        ],
+      ],
+      'primary key' => ['id'],
+      'indexes' => [
+        'batch_id' => ['batch_id'],
+        'email' => ['email'],
+        'status' => ['status'],
+        'user_uid' => ['user_uid'],
+        'quiz_result' => ['quiz_result_id'],
+      ],
+    ],
+  ];
+}

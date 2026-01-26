@@ -1,0 +1,12 @@
+services:
+  txc_goto_webinar_users.registrar:
+    class: 'Drupal\txc_goto_webinar_users\Service\WebinarRegistrar'
+    arguments:
+      - '@go_to_webinar.api'
+      - '@entity_type.manager'
+      - '@logger.channel.txc_goto_webinar_users'
+
+  logger.channel.txc_goto_webinar_users:
+    class: Drupal\Core\Logger\LoggerChannel
+    factory: 'logger.factory:get'
+    arguments: ['txc_goto_webinar_users']

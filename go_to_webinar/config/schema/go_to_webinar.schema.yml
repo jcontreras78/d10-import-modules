@@ -1,0 +1,34 @@
+go_to_webinar.settings:
+  type: config_object
+  label: 'GoTo Webinar settings'
+  mapping:
+    client_id:
+      type: string
+      label: 'Client ID'
+    client_secret:
+      type: string
+      label: 'Client secret'
+    access_token:
+      type: string
+      label: 'Access token'
+    organizer_key:
+      type: string
+      label: 'Organizer key'
+    redirect_uri:
+      type: string
+      label: 'Redirect URI'
+    refresh_token:
+      type: string
+      label: 'Refresh token'
+    token_expiration:
+      type: integer
+      label: 'Token expiration timestamp'
+    authenticated_user:
+      type: string
+      label: 'Authenticated user email'
+    authenticated_at:
+      type: string
+      label: 'Authenticated at'
+    account_key:
+      type: string
+      label: 'Account key'

@@ -6,13 +6,53 @@ go_to_webinar.manage_attendance:
   requirements:
     _permission: 'administer go to webinar'
 
-go_to_webinar.approve_batch:
-  path: '/admin/go-to-webinar/approve-batch'
+go_to_webinar.manage_attendance_batch:
+  path: '/admin/go-to-webinar/manage-attendance/{webinar_id}'
   defaults:
-    _controller: '\Drupal\go_to_webinar\Controller\ApproveBatchController::approve'
-    _title: 'Approve Batch'
+    _form: '\Drupal\go_to_webinar\Form\BatchReviewForm'
+    _title_callback: '\Drupal\go_to_webinar\Form\BatchReviewForm::title'
   requirements:
     _permission: 'administer go to webinar'
+  options:
+    parameters:
+      webinar_id:
+        type: string
+
+go_to_webinar.batch_error_log:
+  path: '/admin/go-to-webinar/batch/{node}/errors'
+  defaults:
+    _controller: '\Drupal\go_to_webinar\Controller\ManageAttendanceController::errorLog'
+    _title: 'Batch error log'
+  requirements:
+    _permission: 'administer go to webinar'
+  options:
+    parameters:
+      node:
+        type: entity:node
+
+go_to_webinar.batch_delete_form:
+  path: '/admin/go-to-webinar/batch/{batch}/delete'
+  defaults:
+    _form: '\Drupal\go_to_webinar\Form\BatchDeleteForm'
+    _title: 'Delete batch'
+  requirements:
+    _permission: 'administer go to webinar'
+  options:
+    parameters:
+      batch:
+        type: integer
+
+go_to_webinar.approve_batch:
+  path: '/admin/go-to-webinar/batch/{batch}/approve'
+  defaults:
+    _form: '\Drupal\go_to_webinar\Form\BatchApproveForm'
+    _title: 'Approve batch'
+  requirements:
+    _permission: 'administer go to webinar'
+  options:
+    parameters:
+      batch:
+        type: integer
 
 go_to_webinar.get_attendance_ajax:
   path: '/go-to-webinar/attendance/ajax'
@@ -36,20 +76,79 @@ go_to_webinar.upload_form:
     _form: '\Drupal\go_to_webinar\Form\WebinarUploadForm'
     _title: 'Upload Webinar Attendance'
   requirements:
-    _permission: 'administer go to webinar'
-
-# go_to_webinar.settings:
-#   path: '/admin/config/go-to-webinar/settings'
-#   defaults:
-#     _form: '\Drupal\go_to_webinar\Form\GoToWebinarSettingsForm'
-#     _title: 'GoToWebinar Settings'
-#   requirements:
-#     _permission: 'administer go to webinar'
+    _permission: 'access content'
 
 go_to_webinar.import_attendance:
   path: '/admin/reports/webinar-import'
   defaults:
     _form: '\Drupal\go_to_webinar\Form\WebinarBatchImportForm'
-    _title: 'Webinar Attendance Import'
+    _title: 'Webinar Attendance Upload'
   requirements:
-    _permission: 'administer site configuration'
+    _permission: 'access content'
+
+# Legacy path retained for backwards compatibility, but no longer used for redirects.
+go_to_webinar.batch_review:
+  path: '/admin/go-to-webinar/batch/{batch}'
+  defaults:
+    _form: '\Drupal\go_to_webinar\Form\BatchReviewForm'
+    _title_callback: '\Drupal\go_to_webinar\Form\BatchReviewForm::title'
+  requirements:
+    _permission: 'administer go to webinar'
+  options:
+    parameters:
+      batch:
+        type: integer
+
+go_to_webinar.batch_attendee_assign:
+  path: '/admin/go-to-webinar/batch/{batch}/attendee/{attendee}/assign'
+  defaults:
+    _form: '\Drupal\go_to_webinar\Form\BatchAttendeeAssignForm'
+    _title: 'Assign attendee user'
+  requirements:
+    _permission: 'administer go to webinar'
+  options:
+    parameters:
+      batch:
+        type: integer
+      attendee:
+        type: integer
+
+go_to_webinar.batch_attendee_create_user:
+  path: '/admin/go-to-webinar/batch/{batch}/attendee/{attendee}/create-user'
+  defaults:
+    _form: '\Drupal\go_to_webinar\Form\BatchAttendeeCreateUserForm'
+    _title: 'Create user for attendee'
+  requirements:
+    _permission: 'administer go to webinar'
+  options:
+    parameters:
+      batch:
+        type: integer
+      attendee:
+        type: integer
+
+go_to_webinar.batch_attendee_edit:
+  path: '/admin/go-to-webinar/batch/{batch}/attendee/{attendee}/edit'
+  defaults:
+    _form: '\Drupal\go_to_webinar\Form\BatchAttendeeEditForm'
+    _title: 'Edit attendee'
+  requirements:
+    _permission: 'administer go to webinar'
+  options:
+    parameters:
+      batch:
+        type: integer
+      attendee:
+        type: integer
+
+go_to_webinar.batch_attendee_bulk_auto_confirm:
+  path: '/admin/go-to-webinar/batch/{batch}/bulk/auto-create/confirm'
+  defaults:
+    _form: '\Drupal\go_to_webinar\Form\BatchAttendeeAutoCreateConfirmForm'
+    _title: 'Confirm auto-create users'
+  requirements:
+    _permission: 'administer go to webinar'
+  options:
+    parameters:
+      batch:
+        type: integer

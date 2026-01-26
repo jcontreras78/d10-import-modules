@@ -1,0 +1,10 @@
+client_id: ''
+client_secret: ''
+access_token: ''
+organizer_key: ''
+redirect_uri: ''
+refresh_token: ''
+token_expiration: 0
+authenticated_user: ''
+authenticated_at: ''
+account_key: ''

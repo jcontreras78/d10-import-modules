@@ -1,7 +1,7 @@
 services:
   go_to_webinar.api:
-    class: 'Drupal\go_to_webinar\Service\GoToWebinarService'
-    arguments: ['@http_client', '@logger.channel.go_to_webinar']
+    class: 'Drupal\go_to_webinar\Services\GoToWebinarService'
+    arguments: ['@http_client', '@logger.channel.go_to_webinar', '@config.factory']
     tags:
       - { name: default }
 
@@ -11,5 +11,22 @@ services:
     arguments: ['go_to_webinar']
 
   go_to_webinar.result_storage:
-    class: 'Drupal\go_to_webinar\Service\WebinarResultStorageService'
-    arguments: ['@logger.factory']
+    class: 'Drupal\go_to_webinar\Services\WebinarResultStorageService'
+    arguments: ['@logger.factory', '@entity_type.manager']
+
+  go_to_webinar.attendance_calculator:
+    class: 'Drupal\go_to_webinar\Services\AttendanceTimeCalculator'
+    arguments: ['@logger.channel.go_to_webinar', '@datetime.time', '@date.formatter']
+
+  go_to_webinar.csv_parser:
+    class: 'Drupal\go_to_webinar\Services\GoToWebinarCsvParser'
+    arguments: ['@logger.channel.go_to_webinar', '@go_to_webinar.attendance_calculator']
+
+  go_to_webinar.batch_storage:
+    class: 'Drupal\go_to_webinar\Services\WebinarBatchStorage'
+    arguments:
+      - '@entity_type.manager'
+      - '@logger.channel.go_to_webinar'
+      - '@password_generator'
+      - '@go_to_webinar.result_storage'
+      - '@database'

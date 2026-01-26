@@ -1,0 +1,1334 @@
+<?php
+
+use Drupal\Core\Access\AccessResult;
+use Drupal\Core\Datetime\DrupalDateTime;
+use Drupal\Core\Entity\EntityInterface;
+use Drupal\go_to_webinar\Services\WebinarBatchStorage;
+use Drupal\Core\Session\AccountInterface;
+use Drupal\node\NodeInterface;
+use Drupal\node\Entity\NodeType;
+use Drupal\field\Entity\FieldStorageConfig;
+use Drupal\field\Entity\FieldConfig;
+
+/**
+ * Implements hook_entity_presave().
+ */
+function go_to_webinar_entity_presave(EntityInterface $entity): void {
+  if (!$entity instanceof NodeInterface) {
+    return;
+  }
+
+  $utilitiesConfig = \Drupal::config('txc_rba_utilities.settings');
+  $webinarEnabled = $utilitiesConfig ? (bool) $utilitiesConfig->get('goto_webinar_enabled') : TRUE;
+  if (!$webinarEnabled) {
+    \Drupal::logger('go_to_webinar')->notice('Skipping GoTo provisioning for node @title (@nid): GoTo Webinar integration disabled in settings.', [
+      '@title' => $entity->label(),
+      '@nid' => $entity->id(),
+    ]);
+    return;
+  }
+
+  $bundle = $entity->bundle();
+  if (!in_array($bundle, ['webinar_presentation', 'manufacturer_webinar'], TRUE)) {
+    return;
+  }
+
+  $hasKeyField = $entity->hasField('field_webinar_key');
+
+  if (!$hasKeyField) {
+    \Drupal::logger('go_to_webinar')->info('Skipping GoTo provisioning for node @title (@nid): webinar identifier fields are not present on this bundle.', [
+      '@title' => $entity->label(),
+      '@nid' => $entity->id(),
+    ]);
+    return;
+  }
+
+  $config = \Drupal::config('go_to_webinar.settings');
+  $organizerKey = $config->get('organizer_key');
+  if (empty($organizerKey)) {
+    $utilitiesConfig = \Drupal::config('txc_rba_utilities.settings');
+    $organizerKey = $utilitiesConfig->get('organizer_key');
+    if (!empty($organizerKey)) {
+      \Drupal::logger('go_to_webinar')->notice('Using organizer key from txc_rba_utilities for node @title (@nid).', [
+        '@title' => $entity->label(),
+        '@nid' => $entity->id(),
+      ]);
+    }
+  }
+
+  if (empty($organizerKey)) {
+    \Drupal::logger('go_to_webinar')->warning('Skipping GoTo provisioning for node @title (@nid): organizer key not configured in go_to_webinar or txc_rba_utilities settings.', [
+      '@title' => $entity->label(),
+      '@nid' => $entity->id(),
+    ]);
+    return;
+  }
+  else {
+    $organizerPreview = substr($organizerKey, 0, 6) . '…';
+    \Drupal::logger('go_to_webinar')->debug('Resolved organizer key @key for node @title (@nid).', [
+      '@key' => $organizerPreview,
+      '@title' => $entity->label(),
+      '@nid' => $entity->id(),
+    ]);
+  }
+
+  $utilitiesConfig = $utilitiesConfig ?? \Drupal::config('txc_rba_utilities.settings');
+  $utilitiesToken = $utilitiesConfig ? $utilitiesConfig->get('access_token') : NULL;
+  $tokenHint = $config->get('access_token') ?: $utilitiesToken;
+  if (empty($tokenHint)) {
+    \Drupal::logger('go_to_webinar')->notice('Node @title (@nid) will rely on utility settings or env vars for GoTo access token.', [
+      '@title' => $entity->label(),
+      '@nid' => $entity->id(),
+    ]);
+  }
+
+  $serverType = $utilitiesConfig ? ($utilitiesConfig->get('server_type') ?? 'dev_clone') : 'dev_clone';
+  $clientIdKey = $serverType === 'new_server' ? 'client_id_prod' : 'client_id_sandbox';
+  $clientId = $utilitiesConfig ? $utilitiesConfig->get($clientIdKey) : NULL;
+  if (empty($clientId)) {
+    $clientId = $config->get('client_id');
+  }
+
+  if (empty($clientId)) {
+    \Drupal::logger('go_to_webinar')->warning('GoTo provisioning for node @title (@nid) may fail: no client ID configured for server type @type (checked txc_rba_utilities.@utility_key and go_to_webinar.settings.client_id).', [
+      '@title' => $entity->label(),
+      '@nid' => $entity->id(),
+      '@type' => $serverType,
+      '@utility_key' => $clientIdKey,
+    ]);
+  }
+  else {
+    $preview = substr($clientId, 0, 6) . '…';
+    \Drupal::logger('go_to_webinar')->debug('Resolved GoTo client ID @preview for node @title (@nid) using server type @type.', [
+      '@preview' => $preview,
+      '@title' => $entity->label(),
+      '@nid' => $entity->id(),
+      '@type' => $serverType,
+    ]);
+  }
+
+  $alreadyProvisioned = $hasKeyField && !$entity->get('field_webinar_key')->isEmpty();
+
+  if (!$entity->isNew() && $alreadyProvisioned) {
+    return;
+  }
+
+  $subject = $entity->label();
+  $course = NULL;
+  if ($bundle === 'webinar_presentation' && $entity->hasField('field_webinar_course') && !$entity->get('field_webinar_course')->isEmpty()) {
+    $course = $entity->get('field_webinar_course')->entity;
+    if ($course instanceof NodeInterface) {
+      $subject = $course->label();
+    }
+  }
+  elseif ($bundle === 'manufacturer_webinar') {
+    $course = $entity;
+  }
+
+  $masterCourseId = '';
+  if ($course instanceof NodeInterface && $course->hasField('field_master_course_id') && !$course->get('field_master_course_id')->isEmpty()) {
+    $masterCourseId = trim((string) $course->get('field_master_course_id')->value);
+  }
+  
+  $sponsorNames = [];
+  if ($course instanceof NodeInterface && $course->hasField('field_sponsor_provider') && !$course->get('field_sponsor_provider')->isEmpty()) {
+    foreach ($course->get('field_sponsor_provider')->referencedEntities() as $sponsor) {
+      if ($sponsor instanceof NodeInterface) {
+        $sponsorNames[] = $sponsor->label();
+      }
+    }
+  }
+
+  if (empty($sponsorNames) && $entity->hasField('field_sponsor_provider') && !$entity->get('field_sponsor_provider')->isEmpty()) {
+    foreach ($entity->get('field_sponsor_provider')->referencedEntities() as $sponsor) {
+      if ($sponsor instanceof NodeInterface) {
+        $sponsorNames[] = $sponsor->label();
+      }
+    }
+  }
+
+  $presenterNames = [];
+  if ($entity->hasField('field_presenter') && !$entity->get('field_presenter')->isEmpty()) {
+    foreach ($entity->get('field_presenter')->referencedEntities() as $presenter) {
+      $presenterNames[] = $presenter->label();
+    }
+  }
+
+  $subjectParts = [];
+  if ($masterCourseId !== '') {
+    $subjectParts[] = $masterCourseId;
+  }
+  if ($subject !== '') {
+    $subjectParts[] = $subject;
+  }
+  if (!empty($sponsorNames)) {
+    $subjectParts[] = implode(', ', $sponsorNames);
+  }
+  if (!empty($subjectParts)) {
+    $subject = implode(' - ', $subjectParts);
+  }
+
+  $descriptionMain = '';
+  if ($entity->hasField('body') && !$entity->get('body')->isEmpty()) {
+    $descriptionMain = $entity->get('body')->value;
+  }
+  elseif ($entity->hasField('field_summary') && !$entity->get('field_summary')->isEmpty()) {
+    $descriptionMain = $entity->get('field_summary')->value;
+  }
+
+  if ($descriptionMain !== '') {
+    $descriptionMain = html_entity_decode($descriptionMain, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    $descriptionMain = preg_replace('/<\/(p|div)>/i', "\n", $descriptionMain);
+    $descriptionMain = preg_replace('/<br\s*\/?\s*>/i', "\n", $descriptionMain);
+    $descriptionMain = trim(strip_tags($descriptionMain));
+    $descriptionMain = preg_replace("/\n{2,}/", "\n\n", $descriptionMain);
+    $descriptionMain = rtrim($descriptionMain, "\n");
+  }
+
+  $descriptionMain = str_replace("\n", "\n\n", $descriptionMain);
+
+  // $learningObjectives = [];
+  // if ($course instanceof NodeInterface && $course->hasField('field_learning_objectives') && !$course->get('field_learning_objectives')->isEmpty()) {
+  //   foreach ($course->get('field_learning_objectives') as $item) {
+  //     $value = trim((string) $item->value);
+  //     if ($value !== '') {
+  //       $learningObjectives[] = $value;
+  //     }
+  //   }
+  // }
+
+  // if (empty($learningObjectives) && $entity->hasField('field_learning_objectives') && !$entity->get('field_learning_objectives')->isEmpty()) {
+  //   foreach ($entity->get('field_learning_objectives') as $item) {
+  //     $value = trim((string) $item->value);
+  //     if ($value !== '') {
+  //       $learningObjectives[] = $value;
+  //     }
+  //   }
+  // }
+
+  // $professions = go_to_webinar_extract_term_labels($course, $entity, 'field_profession_s');
+  // $csiDivisions = go_to_webinar_extract_term_labels($course, $entity, 'field_csi_division');
+  // $aibdDivisions = go_to_webinar_extract_term_labels($course, $entity, 'field_aibd_division');
+  // $tags = go_to_webinar_extract_term_labels($course, $entity, 'field_tags');
+
+  // $applicableCredits = [];
+  // if ($course instanceof NodeInterface && $course->hasField('field_applicable_credits') && !$course->get('field_applicable_credits')->isEmpty()) {
+  //   foreach ($course->get('field_applicable_credits')->referencedEntities() as $creditEntity) {
+  //     if ($creditEntity instanceof NodeInterface) {
+  //       $applicableCredits[] = $creditEntity->label();
+  //     }
+  //   }
+  // }
+
+  // $descriptionPieces = [];
+
+  // if ($masterCourseId !== '') {
+  //   $descriptionPieces[] = 'Master Course ID: ' . $masterCourseId;
+  // }
+
+  // if ($descriptionMain !== '') {
+  //   if (!empty($descriptionPieces)) {
+  //     $descriptionPieces[] = '';
+  //   }
+  //   $expanded = $descriptionMain;
+  //   $expanded = rtrim($expanded, "\n");
+  //   $descriptionPieces[] = $expanded;
+  // }
+
+  // if (!empty($learningObjectives)) {
+  //   $descriptionPieces[] = '';
+  //   $descriptionPieces[] = 'Learning Objectives: ' . implode(' || ', $learningObjectives);
+  // }
+
+  // if (!empty($sponsorNames)) {
+  //   $descriptionPieces[] = ''; // spacer
+  //   $descriptionPieces[] = 'Sponsored by: ' . implode(', ', $sponsorNames);
+  // }
+
+  // if (!empty($presenterNames)) {
+  //   $descriptionPieces[] = ''; // spacer
+  //   $descriptionPieces[] = 'Presented by: ' . implode(', ', $presenterNames);
+  // }
+
+  // if (!empty($professions)) {
+  //   $descriptionPieces[] = ''; // spacer
+  //   $descriptionPieces[] = 'Profession(s): ' . implode(', ', $professions);
+  // }
+
+  // if (!empty($csiDivisions)) {
+  //   $descriptionPieces[] = ''; // spacer
+  //   $descriptionPieces[] = 'CSI Division: ' . implode(', ', $csiDivisions);
+  // }
+
+  // if (!empty($aibdDivisions)) {
+  //   $descriptionPieces[] = ''; // spacer
+  //   $descriptionPieces[] = 'AIBD Division(s): ' . implode(', ', $aibdDivisions);
+  // }
+
+  // if (!empty($applicableCredits)) {
+  //   $descriptionPieces[] = ''; // spacer
+  //   $descriptionPieces[] = 'Applicable Credits: ' . implode(', ', $applicableCredits);
+  // }
+
+  // if (!empty($tags)) {
+  //   $descriptionPieces[] = ''; // spacer
+  //   $descriptionPieces[] = 'Tags: ' . implode(', ', $tags);
+  // }
+
+  // $description = implode("\n", $descriptionPieces);
+
+  $description = $descriptionMain; // <-- main only.
+
+
+  [$startTimestamp, $timezoneName] = go_to_webinar_extract_start_timestamp($entity);
+  if (empty($startTimestamp)) {
+    // \Drupal::logger('go_to_webinar')->warning('Skipping GoTo webinar creation for node @title (@nid): start timestamp missing.', [
+    //   '@title' => $entity->label(),
+    //   '@nid' => $entity->id(),
+    // ]);
+    \Drupal::messenger()->addError(\Drupal::translation()->translate('[ GoTo Webinar ] - ERROR: Webinar creation failed, reason: "missing start time".'));
+    return;
+  }
+
+  // GoTo refuses webinars whose start time is in the past. Bail out early.
+  if ($startTimestamp <= time()) {
+    // \Drupal::logger('go_to_webinar')->warning('Skipping GoTo webinar creation for node @title (@nid): start timestamp @start is not in the future.', [
+    //   '@title' => $entity->label(),
+    //   '@nid' => $entity->id(),
+    //   '@start' => \Drupal::service('date.formatter')->format($startTimestamp, 'custom', 'Y-m-d H:i:s T'),
+    // ]);
+    \Drupal::messenger()->addError(\Drupal::translation()->translate('[ GoTo Webinar ] - ERROR: Webinar creation failed, reason: "start time must be in the future. Please adjust the event date/time."'));
+    return;
+  }
+
+  $endTimestamp = $startTimestamp + 3600;
+
+  $startUtcString = gmdate('Y-m-d\TH:i:s\Z', $startTimestamp);
+  $endUtcString = gmdate('Y-m-d\TH:i:s\Z', $endTimestamp);
+
+  $payload = [
+    'subject' => $subject,
+    'description' => $description ?: $subject,
+    'timeZone' => $timezoneName,
+    'type' => 'single_session',
+    'times' => [
+      [
+        'startTime' => $startUtcString,
+        'endTime' => $endUtcString,
+      ],
+    ],
+  ];
+
+  // \Drupal::logger('go_to_webinar')->debug('Prepared GoTo payload for node @title (@nid): @payload', [
+  //   '@title' => $entity->label(),
+  //   '@nid' => $entity->id(),
+  //   '@payload' => json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+  // ]);
+
+  try {
+    $response = \Drupal::service('go_to_webinar.api')->createWebinar($payload);
+    \Drupal::logger('go_to_webinar')->notice('GoTo webinar API response: @response', ['@response' => json_encode($response, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES)]);
+    $createdKey = $response['webinarKey'] ?? 'unknown';
+    \Drupal::logger('go_to_webinar')->info('Created GoTo webinar @key for node @title.', ['@key' => $createdKey, '@title' => $entity->label()]);
+    \Drupal::messenger()->addStatus(\Drupal::translation()->translate('[ GoTo Webinar ] - SUCCESS: Webinar created (key: @key).', ['@key' => $createdKey]));
+  }
+  catch (\Throwable $e) {
+    // \Drupal::logger('go_to_webinar')->error('GoTo webinar creation failed for node @title: @message', ['@title' => $entity->label(), '@message' => $e->getMessage()]);
+    \Drupal::messenger()->addError(\Drupal::translation()->translate('[ GoTo Webinar ] - ERROR: A webinar could not be created. Please contact a site administrator.'));
+    if (\Drupal::currentUser()->hasPermission('administer site configuration') || \Drupal::currentUser()->hasPermission('administer nodes')) {
+      \Drupal::messenger()->addError(\Drupal::translation()->translate('[ GoTo Webinar ] - ERROR: @message', ['@message' => $e->getMessage()]));
+    }
+    return;
+  }
+
+  if ($hasKeyField && !empty($response['webinarKey'])) {
+    $entity->set('field_webinar_key', $response['webinarKey']);
+  }
+}
+
+/**
+ * Determines the webinar start time for the given node.
+ */
+function go_to_webinar_extract_start_timestamp(NodeInterface $node): array {
+  $candidateFields = [
+    'field_event_date',
+    'field_webinar_presentation_start',
+    'field_start_date',
+  ];
+
+  foreach ($candidateFields as $fieldName) {
+    if (!$node->hasField($fieldName) || $node->get($fieldName)->isEmpty()) {
+      continue;
+    }
+
+    $item = $node->get($fieldName)->first();
+    if (!$item) {
+      continue;
+    }
+
+    $values = $item->getValue();
+    $dateCandidates = [];
+    foreach (['value', 'start_value', 'date'] as $key) {
+      if (!empty($values[$key])) {
+        $dateCandidates[] = $values[$key];
+      }
+    }
+
+    foreach ($dateCandidates as $candidate) {
+      if ($candidate === '' || $candidate === NULL) {
+        continue;
+      }
+
+      $timestamp = is_numeric($candidate) ? (int) $candidate : strtotime($candidate);
+      if ($timestamp === FALSE || $timestamp === NULL) {
+        continue;
+      }
+
+      $tz = $values['timezone']
+        ?? $values['start_timezone']
+        ?? date_default_timezone_get();
+
+      return [$timestamp, $tz];
+    }
+
+    \Drupal::logger('go_to_webinar')->warning('Unable to parse @field for node @title. Values: @values', [
+      '@field' => $fieldName,
+      '@title' => $node->label(),
+      '@values' => json_encode($values),
+    ]);
+  }
+
+  return [NULL, date_default_timezone_get()];
+}
+
+/**
+ * Returns a list of labels from a term reference field.
+ */
+function go_to_webinar_extract_term_labels(?NodeInterface $course, NodeInterface $fallbackNode, string $fieldName): array {
+  $labels = [];
+
+  $entitiesToCheck = array_filter([$course, $fallbackNode]);
+  foreach ($entitiesToCheck as $entity) {
+    if ($entity instanceof NodeInterface && $entity->hasField($fieldName) && !$entity->get($fieldName)->isEmpty()) {
+      foreach ($entity->get($fieldName)->referencedEntities() as $term) {
+        $label = $term->label();
+        if ($label !== '' && !in_array($label, $labels, TRUE)) {
+          $labels[] = $label;
+        }
+      }
+    }
+  }
+
+  return $labels;
+}
+
+/**
+ * Ensure the webinar attendance batch content type and fields exist.
+ */
+function go_to_webinar_batch_field_definitions(): array {
+  return [
+    'field_webinar_key' => [
+      'type' => 'string',
+      'label' => 'Webinar Key',
+      'storage' => ['max_length' => 128],
+    ],
+    'field_webinar_title' => [
+      'type' => 'string',
+      'label' => 'Webinar Title',
+      'storage' => ['max_length' => 512],
+    ],
+    // 'field_sponsor' => [
+    //   'type' => 'string',
+    //   'label' => 'Sponsor',
+    //   'storage' => ['max_length' => 512],
+    // ],
+    'field_presenter' => [
+      'type' => 'string',
+      'label' => 'Presenter',
+      'storage' => ['max_length' => 512],
+    ],
+    'field_display_date' => [
+      'type' => 'string',
+      'label' => 'Display Date',
+      'storage' => ['max_length' => 255],
+    ],
+    'field_actual_start' => [
+      'type' => 'timestamp',
+      'label' => 'Actual Start',
+    ],
+    'field_duration_minutes' => [
+      'type' => 'integer',
+      'label' => 'Duration (minutes)',
+    ],
+    'field_registered_total' => [
+      'type' => 'integer',
+      'label' => 'Registered Total',
+    ],
+    'field_attended_total' => [
+      'type' => 'integer',
+      'label' => 'Attended Total',
+    ],
+    'field_batch_status' => [
+      'type' => 'list_string',
+      'label' => 'Batch Status',
+      'storage' => [
+        'allowed_values' => [
+          'pending' => 'Pending',
+          'in_review' => 'In review',
+          'ready' => 'Ready',
+          'imported' => 'Imported',
+          'error' => 'Error',
+        ],
+      ],
+      'settings' => ['default_value' => [['value' => 'pending']]],
+    ],
+    'field_batch_metadata' => [
+      'type' => 'text_long',
+      'label' => 'Metadata',
+    ],
+    'field_batch_label' => [
+      'type' => 'string',
+      'label' => 'Batch Label',
+      'storage' => ['max_length' => 255],
+    ],
+    'field_batch_approver' => [
+      'type' => 'entity_reference',
+      'label' => 'Legacy Approved by',
+      'storage' => [
+        'settings' => [
+          'target_type' => 'user',
+        ],
+      ],
+      'settings' => [
+        'handler' => 'default',
+      ],
+    ],
+    'field_batch_error' => [
+      'type' => 'text_long',
+      'label' => 'Batch error log',
+    ],
+    'field_quiz_result' => [
+      'type' => 'entity_reference',
+      'label' => 'Quiz result',
+      'storage' => [
+        'settings' => [
+          'target_type' => 'quiz_result',
+        ],
+      ],
+      'settings' => [
+        'handler' => 'default',
+      ],
+    ],
+    'field_webinar_presentation' => [
+      'type' => 'entity_reference',
+      'label' => 'Webinar Presentation',
+      'storage' => [
+        'settings' => [
+          'target_type' => 'node',
+        ],
+      ],
+      'settings' => [
+        'handler' => 'default',
+        'handler_settings' => [
+          'target_bundles' => [
+            'lunch_learn_course' => 'lunch_learn_course',
+            'manufacturer_webinar' => 'manufacturer_webinar',
+            'webinar_presentation' => 'webinar_presentation',
+          ],
+        ],
+      ],
+    ],
+    'field_entry_type' => [
+      'type' => 'boolean',
+      'label' => 'Entry Type',
+    ],
+    'field_group_manager' => [
+      'type' => 'entity_reference',
+      'label' => 'Group Manager',
+      'storage' => [
+        'settings' => [
+          'target_type' => 'user',
+        ],
+      ],
+      'settings' => [
+        'handler' => 'default',
+      ],
+    ],
+    'field_approved_by' => [
+      'type' => 'entity_reference',
+      'label' => 'Approved by',
+      'storage' => [
+        'settings' => [
+          'target_type' => 'user',
+        ],
+      ],
+      'settings' => [
+        'handler' => 'default',
+      ],
+    ],
+  ];
+}
+
+function go_to_webinar_ensure_batch_content_type(): void {
+  $type_id = WebinarBatchStorage::BUNDLE;
+  $type = NodeType::load($type_id);
+  if (!$type) {
+    $type = NodeType::create([
+      'type' => $type_id,
+      'name' => 'Webinar Attendance Batch',
+      'description' => 'Stores parsed GoToWebinar attendance batches for review.',
+      'new_revision' => FALSE,
+    ]);
+    $type->save();
+  }
+
+  foreach (go_to_webinar_batch_field_definitions() as $field_name => $definition) {
+    go_to_webinar_create_field($type_id, $field_name, $definition);
+  }
+}
+
+/**
+ * Ensure the webinar attendee node type exists.
+ */
+function go_to_webinar_ensure_attendee_content_type(): void {
+  $type_id = 'webinar_attendee';
+  $type = NodeType::load($type_id);
+  if (!$type) {
+    $type = NodeType::create([
+      'type' => $type_id,
+      'name' => 'Webinar Attendee',
+      'description' => 'Stores individual webinar attendees staged for import.',
+      'new_revision' => FALSE,
+    ]);
+    $type->save();
+  }
+
+  $fields = [
+    'field_batch_ref' => [
+      'type' => 'entity_reference',
+      'label' => 'Batch',
+      'storage' => [
+        'settings' => [
+          'target_type' => 'node',
+        ],
+      ],
+      'settings' => [
+        'handler' => 'default',
+        'handler_settings' => [
+          'target_bundles' => ['webinar_attendance_batch_item' => 'webinar_attendance_batch_item'],
+        ],
+      ],
+    ],
+    'field_email' => [
+      'type' => 'string',
+      'label' => 'Email',
+      'storage' => ['max_length' => 255],
+    ],
+    'field_first_name' => [
+      'type' => 'string',
+      'label' => 'First name',
+      'storage' => ['max_length' => 255],
+    ],
+    'field_last_name' => [
+      'type' => 'string',
+      'label' => 'Last name',
+      'storage' => ['max_length' => 255],
+    ],
+    'field_minutes' => [
+      'type' => 'integer',
+      'label' => 'Minutes in session',
+    ],
+    'field_score' => [
+      'type' => 'integer',
+      'label' => 'Score',
+    ],
+    'field_role' => [
+      'type' => 'string',
+      'label' => 'Role',
+      'storage' => ['max_length' => 255],
+    ],
+    'field_status' => [
+      'type' => 'list_string',
+      'label' => 'Status',
+      'storage' => [
+        'allowed_values' => [
+          'pending' => 'Pending',
+          'ready' => 'Ready',
+          'skipped' => 'Skipped',
+          'imported' => 'Imported',
+          'error' => 'Error',
+        ],
+      ],
+      'settings' => ['default_value' => [['value' => 'pending']]],
+    ],
+    'field_registration_time' => [
+      'type' => 'timestamp',
+      'label' => 'Registration time',
+    ],
+    'field_time_start' => [
+      'type' => 'timestamp',
+      'label' => 'Session start',
+    ],
+    'field_time_end' => [
+      'type' => 'timestamp',
+      'label' => 'Session end',
+    ],
+    'field_raw_join_leave' => [
+      'type' => 'text_long',
+      'label' => 'Join/leave raw data',
+    ],
+    'field_interest_rating' => [
+      'type' => 'string',
+      'label' => 'Interest rating',
+      'storage' => ['max_length' => 255],
+    ],
+    'field_attended' => [
+      'type' => 'boolean',
+      'label' => 'Attended',
+    ],
+    'field_unsubscribed' => [
+      'type' => 'boolean',
+      'label' => 'Unsubscribed',
+    ],
+    'field_poll_questions' => [
+      'type' => 'text_long',
+      'label' => 'Poll questions',
+    ],
+    'field_poll_answers' => [
+      'type' => 'text_long',
+      'label' => 'Poll answers',
+    ],
+    'field_poll_data' => [
+      'type' => 'text_long',
+      'label' => 'Poll data (JSON)',
+    ],
+    'field_webinar_questions' => [
+      'type' => 'text_long',
+      'label' => 'Webinar questions',
+    ],
+    'field_webinar_answers' => [
+      'type' => 'text_long',
+      'label' => 'Webinar answers',
+    ],
+    'field_survey_questions' => [
+      'type' => 'text_long',
+      'label' => 'Survey questions',
+    ],
+    'field_survey_answers' => [
+      'type' => 'text_long',
+      'label' => 'Survey answers',
+    ],
+    'field_user_reference' => [
+      'type' => 'entity_reference',
+      'label' => 'Matched user',
+      'storage' => [
+        'settings' => [
+          'target_type' => 'user',
+        ],
+      ],
+      'settings' => [
+        'handler' => 'default',
+      ],
+    ],
+    'field_quiz_result' => [
+      'type' => 'entity_reference',
+      'label' => 'Quiz result',
+      'storage' => [
+        'settings' => [
+          'target_type' => 'quiz_result',
+        ],
+      ],
+      'settings' => [
+        'handler' => 'default',
+      ],
+    ],
+  ];
+
+  foreach ($fields as $field_name => $definition) {
+    go_to_webinar_create_field($type_id, $field_name, $definition);
+  }
+}
+
+/**
+ * Helper to create field storage/config if missing.
+ */
+function go_to_webinar_create_field(string $bundle, string $field_name, array $definition): void {
+  $storage = FieldStorageConfig::loadByName('node', $field_name);
+  if (!$storage) {
+    $storageDef = $definition['storage'] ?? [];
+    $settings = $storageDef['settings'] ?? [];
+    if (isset($storageDef['max_length'])) {
+      $settings['max_length'] = $storageDef['max_length'];
+    }
+    $cardinality = $storageDef['cardinality'] ?? 1;
+    $storage = FieldStorageConfig::create([
+      'field_name' => $field_name,
+      'entity_type' => 'node',
+      'type' => $definition['type'],
+      'settings' => $settings,
+      'cardinality' => $cardinality,
+    ]);
+    $storage->save();
+  }
+
+  if (!FieldConfig::loadByName('node', $bundle, $field_name)) {
+    $field_settings = $definition['settings'] ?? [];
+    FieldConfig::create([
+      'field_name' => $field_name,
+      'entity_type' => 'node',
+      'bundle' => $bundle,
+      'label' => $definition['label'],
+      'settings' => $field_settings,
+    ])->save();
+  }
+}
+
+/**
+ * Restrict viewing of attendee nodes.
+ */
+function go_to_webinar_entity_access(EntityInterface $entity, $operation, AccountInterface $account) {
+  if ($entity instanceof NodeInterface && $entity->bundle() === WebinarBatchStorage::ATTENDEE_BUNDLE && $operation === 'view') {
+    return AccessResult::forbidden('Webinar attendee nodes do not expose a canonical view.');
+  }
+  return AccessResult::neutral();
+}
+
+/**
+ * Migrate legacy batch metadata entries into attendee nodes.
+ */
+function go_to_webinar_update_9001(array &$sandbox): string {
+  if (function_exists('go_to_webinar_ensure_batch_content_type')) {
+    go_to_webinar_ensure_batch_content_type();
+  }
+  if (function_exists('go_to_webinar_ensure_attendee_content_type')) {
+    go_to_webinar_ensure_attendee_content_type();
+  }
+
+  if (!isset($sandbox['nids'])) {
+    $node_storage = \Drupal::entityTypeManager()->getStorage('node');
+    $sandbox['nids'] = $node_storage->getQuery()
+      ->condition('type', WebinarBatchStorage::BUNDLE)
+      ->accessCheck(FALSE)
+      ->execute();
+    $sandbox['total'] = count($sandbox['nids']);
+    $sandbox['processed'] = 0;
+  }
+
+  if (empty($sandbox['nids'])) {
+    $sandbox['#finished'] = 1;
+    return t('No webinar batches required attendee migration.');
+  }
+
+  $limit = 5;
+  $batch_storage = \Drupal::service('go_to_webinar.batch_storage');
+  $logger = \Drupal::logger('go_to_webinar');
+  $current_batch = array_splice($sandbox['nids'], 0, $limit);
+
+  foreach ($current_batch as $nid) {
+    try {
+      // loadAttendees() will migrate any metadata-only attendees.
+      $batch_storage->loadAttendees((int) $nid);
+    }
+    catch (\Throwable $e) {
+      $logger->error('Legacy attendee migration failed for batch @nid: @message', [
+        '@nid' => $nid,
+        '@message' => $e->getMessage(),
+      ]);
+    }
+    $sandbox['processed']++;
+  }
+
+  $total = max(1, (int) $sandbox['total']);
+  $sandbox['#finished'] = min(1, $sandbox['processed'] / $total);
+
+  if ($sandbox['#finished'] >= 1) {
+    return t('Migrated attendees for @count batches into dedicated nodes.', ['@count' => $sandbox['processed']]);
+  }
+
+  return t('Migrating webinar attendee metadata (@done of @total batches processed).', [
+    '@done' => $sandbox['processed'],
+    '@total' => $sandbox['total'],
+  ]);
+}
+
+/**
+ * Ensure new batch approver/error fields exist.
+ */
+function go_to_webinar_update_9002(): string {
+  if (function_exists('go_to_webinar_ensure_batch_content_type')) {
+    go_to_webinar_ensure_batch_content_type();
+  }
+  return t('Ensured batch approver/error fields for webinar batches.');
+}
+
+/**
+ * Remove legacy attendee content type and nodes.
+ */
+function go_to_webinar_update_9003(array &$sandbox): string {
+  // Remove the legacy attendee content type and any remaining nodes.
+  $bundle = WebinarBatchStorage::ATTENDEE_BUNDLE; // 'webinar_attendee'
+
+  if (!isset($sandbox['nids'])) {
+    $storage = \Drupal::entityTypeManager()->getStorage('node');
+    $sandbox['nids'] = $storage->getQuery()
+      ->condition('type', $bundle)
+      ->accessCheck(FALSE)
+      ->execute();
+    $sandbox['total'] = count($sandbox['nids']);
+    $sandbox['processed'] = 0;
+  }
+
+  if (!empty($sandbox['nids'])) {
+    $limit = 50;
+    $nids = array_splice($sandbox['nids'], 0, $limit);
+    $entities = \Drupal::entityTypeManager()->getStorage('node')->loadMultiple($nids);
+    foreach ($entities as $entity) {
+      try { $entity->delete(); } catch (\Throwable $e) {}
+      $sandbox['processed']++;
+    }
+    $total = max(1, (int) $sandbox['total']);
+    $sandbox['#finished'] = min(1, $sandbox['processed'] / $total);
+    return t('Deleting legacy attendee nodes (@done of @total).', ['@done' => $sandbox['processed'], '@total' => $sandbox['total']]);
+  }
+
+  // Delete the content type if it still exists.
+  $type = \Drupal\node\Entity\NodeType::load($bundle);
+  if ($type) {
+    try { $type->delete(); } catch (\Throwable $e) {}
+  }
+  $sandbox['#finished'] = 1;
+  return t('Removed legacy attendee content type and nodes.');
+}
+
+/**
+ * Remove legacy batch content type and nodes.
+ */
+function go_to_webinar_update_9004(): string {
+  // Also remove the legacy attendee type first if present to avoid field config
+  // dangling references to the legacy batch bundle.
+  $attendee_bundle = WebinarBatchStorage::ATTENDEE_BUNDLE; // 'webinar_attendee'
+  $attendee_type = \Drupal\node\Entity\NodeType::load($attendee_bundle);
+  if ($attendee_type) {
+    $astorage = \Drupal::entityTypeManager()->getStorage('node');
+    $anids = $astorage->getQuery()->condition('type', $attendee_bundle)->accessCheck(FALSE)->execute();
+    if (!empty($anids)) {
+      $aentities = $astorage->loadMultiple($anids);
+      foreach ($aentities as $entity) { try { $entity->delete(); } catch (\Throwable $e) {} }
+    }
+    try { $attendee_type->delete(); } catch (\Throwable $e) {}
+  }
+
+  // Remove the legacy batch content type and any remaining nodes.
+  $oldBundle = 'webinar_attendance_batch_item';
+
+  $storage = \Drupal::entityTypeManager()->getStorage('node');
+  $nids = $storage->getQuery()->condition('type', $oldBundle)->accessCheck(FALSE)->execute();
+  if (!empty($nids)) {
+    $entities = $storage->loadMultiple($nids);
+    foreach ($entities as $entity) { try { $entity->delete(); } catch (\Throwable $e) {} }
+  }
+  $type = \Drupal\node\Entity\NodeType::load($oldBundle);
+  if ($type) { try { $type->delete(); } catch (\Throwable $e) {} }
+  return t('Removed legacy batch content type and nodes.');
+}
+
+/**
+ * Ensure only required batch fields exist for current workflows.
+ */
+function go_to_webinar_update_9005(): string {
+  // Minimal set of fields needed for calculations and current flows.
+  $required = [
+    'field_webinar_key',
+    'field_webinar_presentation',
+    'field_group_manager',
+    'field_batch_status',
+    'field_batch_error',
+    'field_actual_start',
+    'field_duration_minutes',
+    'field_registered_total',
+    'field_attended_total',
+    'field_batch_label',
+    'field_entry_type',
+    'field_approved_by',
+  ];
+
+  $bundle = WebinarBatchStorage::BUNDLE;
+
+  // Ensure the bundle exists without adding extra fields.
+  $type = NodeType::load($bundle);
+  if (!$type) {
+    $type = NodeType::create([
+      'type' => $bundle,
+      'name' => 'Event Attendance Batch',
+      'description' => 'Stores parsed event attendance batches for review.',
+      'new_revision' => FALSE,
+    ]);
+    $type->save();
+  }
+
+  // Make sure bundle info is refreshed so fields can attach without errors.
+  \Drupal::service('entity_type.bundle.info')->clearCachedBundles();
+
+  // Create only the required fields using existing definitions.
+  $definitions = go_to_webinar_batch_field_definitions();
+  foreach ($required as $field_name) {
+    if (!isset($definitions[$field_name])) {
+      // Skip if a field name is not defined in the central definition map.
+      continue;
+    }
+    go_to_webinar_create_field($bundle, $field_name, $definitions[$field_name]);
+  }
+
+  // Ensure form display components for the required fields.
+  $efd_storage = \Drupal::entityTypeManager()->getStorage('entity_form_display');
+  $form_display = $efd_storage->load("node.{$bundle}.default");
+  if (!$form_display) {
+    $form_display = $efd_storage->create([
+      'id' => "node.{$bundle}.default",
+      'targetEntityType' => 'node',
+      'bundle' => $bundle,
+      'mode' => 'default',
+      'status' => TRUE,
+    ]);
+  }
+
+  // Widget types matching storage type.
+  $widget_map = [
+    'string' => ['type' => 'string_textfield'],
+    'integer' => ['type' => 'number'],
+    'timestamp' => ['type' => 'datetime_timestamp'],
+    'list_string' => ['type' => 'options_select'],
+    'text_long' => ['type' => 'text_textarea'],
+    'boolean' => ['type' => 'boolean_checkbox'],
+    'entity_reference' => ['type' => 'entity_reference_autocomplete'],
+  ];
+
+  $weight = 120; // Place near the bottom, before body typically.
+  foreach ($required as $field_name) {
+    if (!isset($definitions[$field_name])) {
+      continue;
+    }
+    $def = $definitions[$field_name];
+    $storage_type = $def['type'] ?? 'string';
+    $widget = $widget_map[$storage_type]['type'] ?? 'string_textfield';
+    $form_display->setComponent($field_name, [
+      'type' => $widget,
+      'weight' => $weight++,
+      'region' => 'content',
+      'settings' => [],
+    ]);
+  }
+  $form_display->save();
+
+  return t('Ensured minimal fields on webinar attendance batch and updated form display.');
+}
+
+/**
+ * Migrate bundle name webinar_attendance_batch -> event_attendance_batch.
+ */
+function go_to_webinar_update_9006(): string {
+  $old = 'webinar_attendance_batch';
+  $new = WebinarBatchStorage::BUNDLE; // event_attendance_batch
+
+  if ($old === $new) {
+    return t('No batch bundle migration required.');
+  }
+
+  // Create the new bundle if missing.
+  $type = NodeType::load($new);
+  if (!$type) {
+    $type = NodeType::create([
+      'type' => $new,
+      'name' => 'Event Attendance Batch',
+      'description' => 'Stores parsed event attendance batches for review.',
+      'new_revision' => FALSE,
+    ]);
+    $type->save();
+  }
+  \Drupal::service('entity_type.bundle.info')->clearCachedBundles();
+
+  $connection = \Drupal::database();
+  $schema = $connection->schema();
+
+  // Update base node bundle values.
+  $data_table = 'node_field_data';
+  if ($schema->tableExists($data_table) && $schema->fieldExists($data_table, 'type')) {
+    $connection->update($data_table)
+      ->fields(['type' => $new])
+      ->condition('type', $old)
+      ->execute();
+  }
+
+  // Update bundle column in field data tables where present.
+  $fields = array_keys(go_to_webinar_batch_field_definitions());
+  $fields[] = 'body';
+  foreach ($fields as $field_name) {
+    foreach (['node__', 'node_revision__'] as $prefix) {
+      $table = $prefix . $field_name;
+      if ($schema->tableExists($table) && $schema->fieldExists($table, 'bundle')) {
+        $connection->update($table)
+          ->fields(['bundle' => $new])
+          ->condition('bundle', $old)
+          ->execute();
+      }
+    }
+  }
+
+  return t('Migrated Event Attendance batch bundle to %new.', ['%new' => $new]);
+}
+
+/**
+ * Remove mistakenly created 'webinar_attendance_batch' content type if empty.
+ */
+function go_to_webinar_update_9007(): string {
+  $old = 'webinar_attendance_batch';
+
+  // If the old bundle doesn't exist, nothing to do.
+  $type = NodeType::load($old);
+  if (!$type) {
+    return t('No legacy webinar_attendance_batch content type to remove.');
+  }
+
+  // Ensure there are no nodes still using the old bundle.
+  $storage = \Drupal::entityTypeManager()->getStorage('node');
+  $ids = $storage->getQuery()
+    ->condition('type', $old)
+    ->accessCheck(FALSE)
+    ->range(0, 1)
+    ->execute();
+  if (!empty($ids)) {
+    return t('Legacy type still has nodes; not removing.');
+  }
+
+  // Clean up per-bundle FieldConfig entities for the old bundle.
+  /** @var \Drupal\field\FieldConfigStorage $fc_storage */
+  $fc_storage = \Drupal::entityTypeManager()->getStorage('field_config');
+  $to_delete = $fc_storage->loadByProperties([
+    'entity_type' => 'node',
+    'bundle' => $old,
+  ]);
+  foreach ($to_delete as $fc) {
+    $fc->delete();
+  }
+
+  // Remove form/view display configs for the old bundle, if any.
+  $efd_storage = \Drupal::entityTypeManager()->getStorage('entity_form_display');
+  if ($efd = $efd_storage->load("node.{$old}.default")) {
+    $efd->delete();
+  }
+  $evd_storage = \Drupal::entityTypeManager()->getStorage('entity_view_display');
+  if ($evd = $evd_storage->load("node.{$old}.default")) {
+    $evd->delete();
+  }
+  if ($evd_teaser = $evd_storage->load("node.{$old}.teaser")) {
+    $evd_teaser->delete();
+  }
+
+  // Finally, delete the content type itself.
+  $type->delete();
+  \Drupal::service('entity_type.bundle.info')->clearCachedBundles();
+
+  return t('Removed legacy webinar_attendance_batch content type.');
+}
+
+/**
+ * Ensure the attendee storage table exists after refactors.
+ */
+function go_to_webinar_update_9008(): string {
+  $connection = \Drupal::database();
+  $schema = $connection->schema();
+  $table = 'go_to_webinar_attendee';
+  if ($schema->tableExists($table)) {
+    return t('Attendee table already exists.');
+  }
+  if (function_exists('go_to_webinar_schema')) {
+    $tables = go_to_webinar_schema();
+    if (!empty($tables[$table])) {
+      $schema->createTable($table, $tables[$table]);
+      return t('Created attendee storage table.');
+    }
+  }
+  return t('Attendee storage table definition not found.');
+}
+
+/**
+ * Ensure field configs exist on the final bundle after renames.
+ */
+function go_to_webinar_update_9009(): string {
+  $bundle = \Drupal\go_to_webinar\Services\WebinarBatchStorage::BUNDLE; // event_attendance_batch
+
+  // Ensure bundle exists.
+  $type = \Drupal\node\Entity\NodeType::load($bundle);
+  if (!$type) {
+    $type = \Drupal\node\Entity\NodeType::create([
+      'type' => $bundle,
+      'name' => 'Event Attendance Batch',
+      'description' => 'Stores parsed event attendance batches for review.',
+      'new_revision' => FALSE,
+    ]);
+    $type->save();
+  }
+  \Drupal::service('entity_type.bundle.info')->clearCachedBundles();
+
+  // Ensure required field configs are present on the bundle.
+  $definitions = go_to_webinar_batch_field_definitions();
+  $required = [
+    'field_webinar_key',
+    'field_webinar_presentation',
+    'field_group_manager',
+    'field_batch_status',
+    'field_batch_error',
+    'field_actual_start',
+    'field_duration_minutes',
+    'field_registered_total',
+    'field_attended_total',
+    'field_batch_label',
+    'field_entry_type',
+    'field_approved_by',
+  ];
+  foreach ($required as $field_name) {
+    if (!isset($definitions[$field_name])) {
+      continue;
+    }
+    go_to_webinar_create_field($bundle, $field_name, $definitions[$field_name]);
+  }
+
+  // Ensure the form display has components for these fields.
+  $efd_storage = \Drupal::entityTypeManager()->getStorage('entity_form_display');
+  $form_display = $efd_storage->load("node.{$bundle}.default");
+  if (!$form_display) {
+    $form_display = $efd_storage->create([
+      'id' => "node.{$bundle}.default",
+      'targetEntityType' => 'node',
+      'bundle' => $bundle,
+      'mode' => 'default',
+      'status' => TRUE,
+    ]);
+  }
+  $widget_map = [
+    'string' => ['type' => 'string_textfield'],
+    'integer' => ['type' => 'number'],
+    'timestamp' => ['type' => 'datetime_timestamp'],
+    'list_string' => ['type' => 'options_select'],
+    'text_long' => ['type' => 'text_textarea'],
+    'boolean' => ['type' => 'boolean_checkbox'],
+    'entity_reference' => ['type' => 'entity_reference_autocomplete'],
+  ];
+  $weight = 120;
+  foreach ($required as $field_name) {
+    if (!isset($definitions[$field_name])) {
+      continue;
+    }
+    $storage_type = $definitions[$field_name]['type'] ?? 'string';
+    $widget = $widget_map[$storage_type]['type'] ?? 'string_textfield';
+    $form_display->setComponent($field_name, [
+      'type' => $widget,
+      'weight' => $weight++,
+      'region' => 'content',
+      'settings' => [],
+    ]);
+  }
+  $form_display->save();
+
+  return t('Ensured required field configs and form display on Event Attendance Batch.');
+}
+
+/**
+ * Ensure attendee storage table exists (safety net).
+ */
+function go_to_webinar_update_9010(): string {
+  $connection = \Drupal::database();
+  $schema = $connection->schema();
+  $table = 'go_to_webinar_attendee';
+  if ($schema->tableExists($table)) {
+    return t('Attendee table already exists.');
+  }
+  // Prefer hook_schema() definition.
+  $definition = NULL;
+  if (function_exists('go_to_webinar_schema')) {
+    $tables = go_to_webinar_schema();
+    $definition = $tables[$table] ?? NULL;
+  }
+  if ($definition === NULL) {
+    // Inline definition fallback (mirrors go_to_webinar.install).
+    $definition = [
+      'description' => 'Stores staged attendee records for webinar attendance batches.',
+      'fields' => [
+        'id' => ['type' => 'serial', 'unsigned' => TRUE, 'not null' => TRUE],
+        'uuid' => ['type' => 'varchar', 'length' => 128, 'not null' => FALSE],
+        'batch_id' => ['type' => 'int', 'unsigned' => TRUE, 'not null' => TRUE],
+        'first_name' => ['type' => 'varchar', 'length' => 255, 'not null' => FALSE],
+        'last_name' => ['type' => 'varchar', 'length' => 255, 'not null' => FALSE],
+        'email' => ['type' => 'varchar', 'length' => 255, 'not null' => TRUE, 'default' => ''],
+        'minutes' => ['type' => 'int', 'not null' => TRUE, 'default' => 0],
+        'score' => ['type' => 'int', 'not null' => TRUE, 'default' => 0],
+        'status' => ['type' => 'varchar', 'length' => 32, 'not null' => TRUE, 'default' => 'pending'],
+        'user_uid' => ['type' => 'int', 'unsigned' => TRUE, 'not null' => FALSE],
+        'role' => ['type' => 'varchar', 'length' => 64, 'not null' => FALSE],
+        'registration_time' => ['type' => 'int', 'not null' => FALSE],
+        'time_start' => ['type' => 'int', 'not null' => FALSE],
+        'time_end' => ['type' => 'int', 'not null' => FALSE],
+        'raw_join_leave' => ['type' => 'text', 'size' => 'big', 'not null' => FALSE],
+        'interest_rating' => ['type' => 'varchar', 'length' => 64, 'not null' => FALSE],
+        'attended' => ['type' => 'int', 'size' => 'tiny', 'not null' => TRUE, 'default' => 0],
+        'unsubscribed' => ['type' => 'int', 'size' => 'tiny', 'not null' => TRUE, 'default' => 0],
+        'poll_questions' => ['type' => 'text', 'size' => 'big', 'not null' => FALSE],
+        'poll_answers' => ['type' => 'text', 'size' => 'big', 'not null' => FALSE],
+        'poll_data' => ['type' => 'text', 'size' => 'big', 'not null' => FALSE],
+        'webinar_questions' => ['type' => 'text', 'size' => 'big', 'not null' => FALSE],
+        'webinar_answers' => ['type' => 'text', 'size' => 'big', 'not null' => FALSE],
+        'survey_questions' => ['type' => 'text', 'size' => 'big', 'not null' => FALSE],
+        'survey_answers' => ['type' => 'text', 'size' => 'big', 'not null' => FALSE],
+        'quiz_result_id' => ['type' => 'int', 'unsigned' => TRUE, 'not null' => FALSE],
+        'created' => ['type' => 'int', 'not null' => TRUE, 'default' => 0],
+        'changed' => ['type' => 'int', 'not null' => TRUE, 'default' => 0],
+      ],
+      'primary key' => ['id'],
+      'indexes' => [
+        'batch_id' => ['batch_id'],
+        'email' => ['email'],
+        'status' => ['status'],
+        'user_uid' => ['user_uid'],
+        'quiz_result' => ['quiz_result_id'],
+      ],
+    ];
+  }
+  $schema->createTable($table, $definition);
+  return t('Created attendee storage table (9010).');
+}
+
+/**
+ * Convert an attendee node into a table row definition.
+ */
+function go_to_webinar_convert_attendee_node(NodeInterface $node): array {
+  return [
+    'id' => (int) $node->id(),
+    'uuid' => $node->uuid(),
+    'batch_id' => (int) ($node->get('field_batch_ref')->target_id ?? 0),
+    'first_name' => $node->get('field_first_name')->value ?? '',
+    'last_name' => $node->get('field_last_name')->value ?? '',
+    'email' => strtolower($node->get('field_email')->value ?? ''),
+    'minutes' => (int) ($node->get('field_minutes')->value ?? 0),
+    'score' => (int) ($node->get('field_score')->value ?? $node->get('field_minutes')->value ?? 0),
+    'status' => $node->get('field_status')->value ?? 'pending',
+    'user_uid' => (int) ($node->get('field_user_reference')->target_id ?? 0) ?: NULL,
+    'role' => $node->get('field_role')->value ?? '',
+    'registration_time' => $node->get('field_registration_time')->value ? (int) $node->get('field_registration_time')->value : NULL,
+    'time_start' => $node->get('field_time_start')->value ? (int) $node->get('field_time_start')->value : NULL,
+    'time_end' => $node->get('field_time_end')->value ? (int) $node->get('field_time_end')->value : NULL,
+    'raw_join_leave' => $node->get('field_raw_join_leave')->value ?? NULL,
+    'interest_rating' => $node->get('field_interest_rating')->value ?? NULL,
+    'attended' => (int) ($node->get('field_attended')->value ?? 0),
+    'unsubscribed' => (int) ($node->get('field_unsubscribed')->value ?? 0),
+    'poll_questions' => $node->get('field_poll_questions')->value ?? NULL,
+    'poll_answers' => $node->get('field_poll_answers')->value ?? NULL,
+    'poll_data' => $node->get('field_poll_data')->value ?? NULL,
+    'webinar_questions' => $node->get('field_webinar_questions')->value ?? NULL,
+    'webinar_answers' => $node->get('field_webinar_answers')->value ?? NULL,
+    'survey_questions' => $node->get('field_survey_questions')->value ?? NULL,
+    'survey_answers' => $node->get('field_survey_answers')->value ?? NULL,
+    'quiz_result_id' => (int) ($node->get('field_quiz_result')->target_id ?? 0) ?: NULL,
+    'created' => (int) $node->getCreatedTime(),
+    'changed' => (int) $node->getChangedTime(),
+  ];
+}

@@ -34,7 +34,18 @@ services:
     tags:
       - { name: drush.command }
 
+  txc_csv_imports.import_webinar_results:
+    class: Drupal\txc_csv_imports\Commands\TxcImportWebinarResultsCommands
+    arguments: ['@logger.channel.default', '@database', '@entity_field.manager']
+    tags:
+      - { name: drush.command }
+
   txc_csv_imports.import_users_commands:
     class: Drupal\txc_csv_imports\Commands\TxcImportUsersCommands
+    tags:
+      - { name: drush.command }
+
+  txc_csv_imports.import_run_all:
+    class: Drupal\txc_csv_imports\Commands\TxcImportRunAllCommands
     tags:
       - { name: drush.command }

@@ -22,9 +22,27 @@ class AuthenticationController extends ControllerBase {
   }
 
   public function authenticate() {
-    $client_id = $this->getConfig('client_id');
-    $client_secret = $this->getConfig('client_secret');
-    $redirect_uri = $this->getConfig('redirect_uri'); // Must match the one set in GoTo dev console
+    $utilitiesConfig = \Drupal::config('txc_rba_utilities.settings');
+    $goToConfig = \Drupal::config('go_to_webinar.settings');
+
+    $serverType = $utilitiesConfig->get('server_type') ?? 'dev_clone';
+    if ($serverType === 'new_server') {
+      $client_id = $utilitiesConfig->get('client_id_prod');
+      $client_secret = $utilitiesConfig->get('client_secret_prod');
+    }
+    else {
+      $client_id = $utilitiesConfig->get('client_id_sandbox');
+      $client_secret = $utilitiesConfig->get('client_secret_sandbox');
+    }
+
+    $redirect_uri = $goToConfig->get('redirect_uri') ?: $utilitiesConfig->get('redirect_uri');
+
+    $clientPreview = $client_id ? substr($client_id, 0, 6) . '…' : '(missing)';
+    \Drupal::logger('txc_rba_utilities')->notice('Starting GoTo OAuth exchange (server type: @type, client: @client, redirect: @redirect)', [
+      '@type' => $serverType,
+      '@client' => $clientPreview,
+      '@redirect' => $redirect_uri ?? '(missing)',
+    ]);
     $authorization_code = $this->request->query->get('code');
 
     if (!$authorization_code) {
@@ -58,26 +76,26 @@ class AuthenticationController extends ControllerBase {
 
       $data = json_decode($response->getBody(), true);
       $this->storeTokenData($data);
-      // Fetch authenticated user info from GoToWebinar.
+      // Record token metadata for reference.
       if (!empty($data['access_token'])) {
-        try {
-          $userResponse = $client->request('GET', 'https://api.getgo.com/userInfo', [
-            'headers' => [
-              'Authorization' => 'Bearer ' . $data['access_token'],
-              'Accept' => 'application/json',
-            ],
-          ]);
-          $userData = json_decode($userResponse->getBody(), true);
-          $config = \Drupal::service('config.factory')->getEditable('txc_rba_utilities.settings');
-          $config->set('authenticated_user', $userData['email'] ?? 'Unknown');
-          $config->set('authenticated_at', date('Y-m-d H:i:s'));
-          $config->save();
-        } catch (\Exception $userEx) {
-          \Drupal::logger('txc_rba_utilities')->warning('Could not fetch user info: @message', ['@message' => $userEx->getMessage()]);
-        }
+        $now = date('Y-m-d H:i:s');
+
+        $goToEditable = \Drupal::service('config.factory')->getEditable('go_to_webinar.settings');
+        $goToEditable
+          ->set('access_token', $data['access_token'])
+          ->set('refresh_token', $data['refresh_token'] ?? '')
+          ->set('token_expiration', !empty($data['expires_in']) ? (time() + (int) $data['expires_in']) : 0)
+          ->set('authenticated_user', $this->request->get('username') ?? $goToEditable->get('authenticated_user'))
+          ->set('authenticated_at', $now)
+          ->save();
+
+        \Drupal::logger('txc_rba_utilities')->notice('GoTo access token stored (expires in @expires seconds).', [
+          '@expires' => $data['expires_in'] ?? 'unknown',
+        ]);
       }
       return $this->redirect('txc_rba_utilities.settings');
     } catch (\Exception $e) {
+      \Drupal::logger('txc_rba_utilities')->error('GoTo OAuth exchange failed: @message', ['@message' => $e->getMessage()]);
       return new JsonResponse([
         'status' => 'error',
         'message' => $e->getMessage(),
@@ -86,9 +104,19 @@ class AuthenticationController extends ControllerBase {
   }
 
   public function refreshToken() {
-    $client_id = $this->getConfig('client_id');
-    $client_secret = $this->getConfig('client_secret');
-    $refresh_token = $this->getConfig('refresh_token');
+    $utilitiesConfig = \Drupal::config('txc_rba_utilities.settings');
+    $goToConfig = \Drupal::config('go_to_webinar.settings');
+    $serverType = $utilitiesConfig->get('server_type') ?? 'dev_clone';
+    if ($serverType === 'new_server') {
+      $client_id = $utilitiesConfig->get('client_id_prod');
+      $client_secret = $utilitiesConfig->get('client_secret_prod');
+    }
+    else {
+      $client_id = $utilitiesConfig->get('client_id_sandbox');
+      $client_secret = $utilitiesConfig->get('client_secret_sandbox');
+    }
+
+    $refresh_token = $goToConfig->get('refresh_token') ?? $utilitiesConfig->get('refresh_token');
 
     if (!$refresh_token) {
       return new JsonResponse([
@@ -114,8 +142,10 @@ class AuthenticationController extends ControllerBase {
 
       $data = json_decode($response->getBody(), true);
       $this->storeTokenData($data);
+      \Drupal::logger('txc_rba_utilities')->notice('GoTo access token refreshed successfully.');
       return new JsonResponse(['status' => 'success', 'data' => $data]);
     } catch (\Exception $e) {
+      \Drupal::logger('txc_rba_utilities')->error('GoTo token refresh failed: @message', ['@message' => $e->getMessage()]);
       return new JsonResponse([
         'status' => 'error',
         'message' => $e->getMessage(),
@@ -128,8 +158,17 @@ class AuthenticationController extends ControllerBase {
   }
 
   public function redirectToGotoAuth() {
-    $client_id = $this->getConfig('client_id');
-    $redirect_uri = $this->getConfig('redirect_uri');
+    $utilitiesConfig = \Drupal::config('txc_rba_utilities.settings');
+    $goToConfig = \Drupal::config('go_to_webinar.settings');
+    $serverType = $utilitiesConfig->get('server_type') ?? 'dev_clone';
+    if ($serverType === 'new_server') {
+      $client_id = $utilitiesConfig->get('client_id_prod');
+    }
+    else {
+      $client_id = $utilitiesConfig->get('client_id_sandbox');
+    }
+
+    $redirect_uri = $goToConfig->get('redirect_uri') ?: $utilitiesConfig->get('redirect_uri');
 
     if (!$client_id || !$redirect_uri) {
       $this->messenger()->addError($this->t('Missing Client ID or Redirect URI in configuration.'));
@@ -145,34 +184,22 @@ class AuthenticationController extends ControllerBase {
     return new \Drupal\Core\Routing\TrustedRedirectResponse($auth_url);
   }
 
-  private function getConfig($key) {
-    $config = \Drupal::config('txc_rba_utilities.settings');
-
-    // Resolve dynamic keys for client_id and client_secret based on server_type.
-    if ($key === 'client_id' || $key === 'client_secret') {
-      $server_type = $config->get('server_type') ?? 'dev_clone';
-
-      if ($server_type === 'new_server') {
-        return $config->get($key . '_prod');
-      } else {
-        return $config->get($key . '_sandbox');
-      }
-    }
-
-    return $config->get($key);
-  }
-
   private function storeTokenData(array $data) {
-    $config = \Drupal::service('config.factory')->getEditable('txc_rba_utilities.settings');
+    $goToEditable = \Drupal::service('config.factory')->getEditable('go_to_webinar.settings');
+
     if (isset($data['access_token'])) {
-      $config->set('access_token', $data['access_token']);
+      $goToEditable->set('access_token', $data['access_token']);
     }
     if (isset($data['refresh_token'])) {
-      $config->set('refresh_token', $data['refresh_token']);
+      $goToEditable->set('refresh_token', $data['refresh_token']);
     }
     if (isset($data['expires_in'])) {
-      $config->set('token_expiration', time() + $data['expires_in']);
+      $goToEditable->set('token_expiration', time() + $data['expires_in']);
     }
-    $config->save();
+    if (!empty($data['account_key'])) {
+      $goToEditable->set('account_key', $data['account_key']);
+    }
+
+    $goToEditable->save();
   }
 }

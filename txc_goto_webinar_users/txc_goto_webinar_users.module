@@ -1,0 +1,113 @@
+<?php
+
+use Drupal\Core\Form\FormStateInterface;
+use Drupal\webform\WebformSubmissionInterface;
+
+/**
+ * Implements hook_webform_submission_form_alter().
+ */
+function txc_goto_webinar_users_webform_submission_form_alter(array &$form, FormStateInterface $form_state, $form_id) {
+
+  $formObject = $form_state->getFormObject();
+  if (!$formObject || !method_exists($formObject, 'getEntity')) {
+    \Drupal::logger('txc_goto_webinar_users')->debug('Form alter skipped: no form object available for form_id @id.', [
+      '@id' => $form_id,
+    ]);
+    return;
+  }
+
+  $submission = $formObject->getEntity();
+  if (!$submission instanceof WebformSubmissionInterface) {
+    \Drupal::logger('txc_goto_webinar_users')->debug('Form alter skipped: entity is not a Webform submission (form_id @id).', [
+      '@id' => $form_id,
+    ]);
+    return;
+  }
+
+  if (!$submission->isNew()) {
+    \Drupal::logger('txc_goto_webinar_users')->debug('Skipping submission @sid: not new.', [
+      '@sid' => $submission->id(),
+    ]);
+    return;
+  }
+
+  $webform = $submission->getWebform();
+  $hasTargetElement = $webform && $webform->getElement('webinar_presentation_node_id');
+
+  $data = $submission->getData();
+  $rawReference = txc_goto_webinar_users_find_value_by_key($data, 'webinar_presentation_node_id');
+  if ($rawReference === NULL) {
+    $rawReference = $form_state->getValue('webinar_presentation_node_id');
+  }
+  \Drupal::logger('txc_goto_webinar_users')->debug('Submission @sid resolved webinar reference: element present = @present, value = @value', [
+    '@sid' => $submission->id(),
+    '@present' => $hasTargetElement ? 'yes' : 'no',
+    '@value' => is_scalar($rawReference) ? $rawReference : json_encode($rawReference),
+  ]);
+
+  if (!$hasTargetElement && empty($rawReference)) {
+    \Drupal::logger('txc_goto_webinar_users')->debug('No webinar reference found for submission @sid.', [
+      '@sid' => $submission->id(),
+    ]);
+    return;
+  }
+
+  if (!isset($form['#validate']) || !is_array($form['#validate'])) {
+    $form['#validate'] = [];
+  }
+
+  array_unshift($form['#validate'], 'txc_goto_webinar_users_webform_submission_validate');
+  \Drupal::logger('txc_goto_webinar_users')->debug('Validation handler attached for submission @sid.', [
+    '@sid' => $submission->id(),
+  ]);
+}
+
+/**
+ * Validation handler to register user for GoTo webinar before save.
+ */
+function txc_goto_webinar_users_webform_submission_validate(array &$form, FormStateInterface $form_state) {
+  $formObject = $form_state->getFormObject();
+  if (!$formObject || !method_exists($formObject, 'getEntity')) {
+    return;
+  }
+
+  $submission = $formObject->getEntity();
+  if (!$submission instanceof WebformSubmissionInterface) {
+    return;
+  }
+
+  /** @var \Drupal\txc_goto_webinar_users\Service\WebinarRegistrar $registrar */
+  $registrar = \Drupal::service('txc_goto_webinar_users.registrar');
+
+  try {
+    $result = $registrar->registerSubmission($submission, $form_state);
+
+    if (!empty($result['join_link'])) {
+      $submission->setElementData('join_link', $result['join_link']);
+      $form_state->setValue('join_link', $result['join_link']);
+    }
+  }
+  catch (\Drupal\txc_goto_webinar_users\Exception\WebinarRegistrationException $exception) {
+    $form_state->setErrorByName('', t('Registration failed, please contact Ron Blank about this registration error'));
+  }
+}
+
+/**
+ * Recursively finds a value in a nested array by key.
+ */
+function txc_goto_webinar_users_find_value_by_key($data, string $needle) {
+  if (is_array($data)) {
+    foreach ($data as $key => $value) {
+      if ($key === $needle) {
+        return $value;
+      }
+      if (is_array($value)) {
+        $found = txc_goto_webinar_users_find_value_by_key($value, $needle);
+        if ($found !== NULL) {
+          return $found;
+        }
+      }
+    }
+  }
+  return NULL;
+}

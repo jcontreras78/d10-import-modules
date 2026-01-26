@@ -16,7 +16,6 @@ use Drupal\Core\Entity\RevisionableInterface;
  */
 class TxcImportUsersCommands extends DrushCommands {
 
-
   /**
    * Import statistics.
    */
@@ -25,6 +24,7 @@ class TxcImportUsersCommands extends DrushCommands {
   protected $errors = 0;
   protected $updated = 0;
   protected $loggedMissingUsers = [];
+  protected array $skippedCounts = [];
   /**
    * Path to the missing users CSV log.
    */
@@ -33,6 +33,10 @@ class TxcImportUsersCommands extends DrushCommands {
    * Array of existing user IDs in the database.
    */
   protected $existingUserIds = [];
+  /**
+   * Aggregate of error reasons => counts.
+   */
+  protected array $errorReasons = [];
 
 
 
@@ -44,11 +48,13 @@ class TxcImportUsersCommands extends DrushCommands {
    * @alias txc-import-users
    * @option no-update Prevent updating existing records.
    * @option force-update Force update existing records even if no changes are detected.
+   * @option update-init-only Only backfill the users_field_data.init column; insert full users if missing.
    * @option continue Resume the import process from the last processed record.
    */
-  public function importUsers(array $options = ['no-update' => FALSE, 'force-update' => FALSE, 'continue' => FALSE]) {
+  public function importUsers(array $options = ['no-update' => FALSE, 'force-update' => FALSE, 'continue' => FALSE, 'update-init-only' => FALSE]) {
 
     $output = new ConsoleOutput();
+    $this->skippedCounts = [];
 
     // No quiz check for users import.
 
@@ -64,28 +70,10 @@ class TxcImportUsersCommands extends DrushCommands {
         ],
         'primary key' => ['id'],
       ]);
-    } else {
-      $fields = $schema->fieldNames('txc_import_progress');
-      $required_fields = [
-        'csv_file' => ['type' => 'varchar', 'length' => 255, 'not null' => TRUE],
-        'import_type' => ['type' => 'varchar', 'length' => 64, 'not null' => TRUE],
-        'profile_id' => ['type' => 'varchar', 'length' => 255, 'not null' => TRUE],
-      ];
-      \Drupal::logger('txc_csv_imports')->notice('Existing fields in txc_import_progress: ' . implode(', ', $fields));
-
-      foreach ($required_fields as $field_name => $spec) {
-        if (!in_array($field_name, $fields) && is_array($spec)) {
-          try {
-            $schema->addField('txc_import_progress', $field_name, $spec);
-            \Drupal::logger('txc_csv_imports')->notice("Added missing column '$field_name' to table 'txc_import_progress'.");
-          } catch (\Exception $e) {
-            // \Drupal::logger('txc_csv_imports')->error("Could not add column '$field_name': " . $e->getMessage());
-          }
-        }
-      }
     }
 
     $continue = $options['continue'];
+    $updateInitOnly = !empty($options['update-init-only']);
     $lastProcessed = NULL;
     $lastFile = NULL;
 
@@ -121,7 +109,8 @@ class TxcImportUsersCommands extends DrushCommands {
       exit(1);
     });
 
-    $errorRecords = $this->loadErrorRecords(DRUPAL_ROOT . '/../D7_exports/validation_errors/');
+    $errorsDir = DRUPAL_ROOT . '/../D7_exports/validation_errors/';
+    $errorRecords = $this->loadErrorRecords($errorsDir);
     $noUpdate = $options['no-update'];
     $forceUpdate = $options['force-update'];
 
@@ -139,7 +128,6 @@ class TxcImportUsersCommands extends DrushCommands {
     }
 
     // Retrieve all existing user IDs before processing for optimal efficiency.
-    // Always load existing user IDs regardless of --no-update.
     $this->existingUserIds = $this->getExistingUserIds();
 
     // Progress bar for the one file
@@ -148,19 +136,31 @@ class TxcImportUsersCommands extends DrushCommands {
     $fileProgress->setFormat("Processing File [%bar%] %percent%% (%current%/%max%)");
     $fileProgress->start();
 
-    $this->processUserCsvFile($file, $errorRecords, $fileProgress, $noUpdate, $forceUpdate, $continue, $lastProcessed);
+    $this->processUserCsvFile($file, $errorRecords, $fileProgress, $noUpdate, $forceUpdate, $continue, $lastProcessed, $updateInitOnly);
 
     $fileProgress->finish();
     $output->writeln("\n<info>User Import Summary:</info>");
-    $output->writeln("<info>✔ Imported: {$this->imported}</info>");
+    $totalProcessed = $this->imported + $this->updated + $this->skipped;
+    $combinedProcessed = $this->imported + $this->updated;
+    $output->writeln("<info>✔ Total processed: {$totalProcessed}</info>");
+    $output->writeln("<info>✔ New & Updated records: {$combinedProcessed}</info>");
+    $output->writeln("<info>✔ New records: {$this->imported}</info>");
+    $output->writeln("<info>✔ Updated records: {$this->updated}</info>");
     $output->writeln("<comment>⚠ Skipped: {$this->skipped}</comment>");
     $output->writeln("<error>❌ Errors: {$this->errors}</error>");
+    $this->printSkipSummary($output);
+    if ($this->errors > 0 && !empty($this->errorReasons)) {
+      $output->writeln("<error>Error breakdown:</error>");
+      foreach ($this->errorReasons as $reason => $count) {
+        $output->writeln(sprintf(' - %d × %s', $count, $reason));
+      }
+    }
   }
 
   /**
    * Processes a single user CSV file with a progress bar.
    */
-  private function processUserCsvFile($filepath, $errorRecords, $fileProgress, $noUpdate, $forceUpdate, $continue, $lastProcessed) {
+  private function processUserCsvFile($filepath, $errorRecords, $fileProgress, $noUpdate, $forceUpdate, $continue, $lastProcessed, bool $updateInitOnly = FALSE) {
     $output = new ConsoleOutput();
     $handle = fopen($filepath, "r");
     if ($handle === FALSE) {
@@ -169,7 +169,14 @@ class TxcImportUsersCommands extends DrushCommands {
     }
     // Prepare skipped log path (per import file)
     $fileName = basename($filepath);
-    $skippedLogPath = DRUPAL_ROOT . '/../D7_exports/users/' . $fileName . '.skipped.csv';
+    $skippedDirectory = DRUPAL_ROOT . '/../D7_exports/skipped/users';
+    if (!is_dir($skippedDirectory)) {
+      mkdir($skippedDirectory, 0775, TRUE);
+    }
+    $skippedLogPath = $skippedDirectory . '/' . $fileName . '.skipped.csv';
+    if (!$continue && file_exists($skippedLogPath)) {
+      unlink($skippedLogPath);
+    }
 
     // Define headers for user CSV
     // Assume: uid, name, mail, status, created, changed, etc.
@@ -209,7 +216,7 @@ class TxcImportUsersCommands extends DrushCommands {
             ->execute();
         }
       }
-      $this->processUserRow($data, $errorRecords, $noUpdate, $forceUpdate, $skippedLogPath);
+      $this->processUserRow($data, $errorRecords, $noUpdate, $forceUpdate, $skippedLogPath, $updateInitOnly);
       $fileProgress->advance();
     }
     fclose($handle);
@@ -219,11 +226,11 @@ class TxcImportUsersCommands extends DrushCommands {
    * Processes each row of the user CSV and creates user entities.
    * Only basic skeleton; adjust fields as needed.
    */
-  private function processUserRow(array $data, $errorRecords, $noUpdate, $forceUpdate, $skippedLogPath = null) {
+  private function processUserRow(array $data, $errorRecords, $noUpdate, $forceUpdate, $skippedLogPath = null, bool $updateInitOnly = FALSE) {
     // Extract user fields, use 'email' instead of 'mail'
     $uid = $data['uid'] ?? NULL;
     $name = $data['name'] ?? '';
-    $email = $data['email'] ?? '';
+    $email = $data['email'] ?? ($data['mail'] ?? '');
     $status = isset($data['status']) ? (int) $data['status'] : 1;
     $created = isset($data['created']) ? strtotime($data['created']) ?: time() : time();
     $changed = isset($data['changed']) ? strtotime($data['changed']) ?: time() : time();
@@ -231,9 +238,8 @@ class TxcImportUsersCommands extends DrushCommands {
 
     // Validate required fields
     if (!$uid || !$name || !$email) {
-      $this->skipped++;
       $reason = 'Missing required user data';
-      $this->printRowStatus('skipped', $reason);
+      $this->recordSkip($uid, $reason);
       $this->logMissingUser($uid, $reason);
       return;
     }
@@ -241,24 +247,93 @@ class TxcImportUsersCommands extends DrushCommands {
     // Check if user already exists using loaded IDs for consistency.
     $user_exists = in_array($uid, $this->existingUserIds);
 
+    if ($updateInitOnly) {
+      if ($user_exists) {
+        $initUpdated = $this->updateUserInitField($uid, $email);
+        if ($initUpdated) {
+          $this->printRowStatus('updated', "Init field updated for UID {$uid}");
+          $this->updated++;
+        }
+        else {
+          $this->printRowStatus('skipped', "Init already populated for UID {$uid}");
+          $this->skipped++;
+        }
+        return;
+      }
+      // If user does not exist we proceed with normal creation below.
+    }
+
     if ($user_exists && $noUpdate) {
-      $this->skipped++;
       $reason = "User exists and --no-update is set.";
-      $this->printRowStatus('skipped', $reason);
+      $this->recordSkip($uid, $reason);
       $this->logMissingUser($uid, $reason);
       return;
     }
 
-    // Insert or update user record, store hashed password in 'pass'
+    $access = isset($data['access']) ? (strtotime($data['access']) ?: $changed) : $changed;
+
+    // Insert or update user record, store hashed password in 'pass'.
     try {
       if ($user_exists) {
+        if (!$forceUpdate) {
+          $existingChanged = $this->getExistingUserChanged($uid);
+          if ($existingChanged !== NULL && $changed < $existingChanged) {
+            $csvHuman = $this->formatTimestamp($changed);
+            $dbHuman = $this->formatTimestamp($existingChanged);
+            $reason = sprintf('CSV changed %s is older than existing %s', $csvHuman, $dbHuman);
+            $this->recordSkip($uid, $reason, 'CSV timestamp older than database');
+            if ($skippedLogPath) {
+              $this->logSkippedUser($skippedLogPath, $uid, 'CSV timestamp older than database', $changed, $existingChanged);
+            }
+            return;
+          }
+        }
+
+        $base_update = [
+          'name' => $name,
+          'mail' => $email,
+          'status' => $status,
+          'changed' => $changed,
+          'access' => $access,
+          'login' => $access,
+          'init' => $email,
+        ];
+        if ($password) {
+          $base_update['pass'] = $password;
+        }
+        $base_update = $this->filterBaseUserFields($base_update);
+        $base_rows = 1;
+        if (!empty($base_update)) {
+          $base_rows = \Drupal::database()->update('users')
+            ->fields($base_update)
+            ->condition('uid', $uid)
+            ->execute();
+        }
+
+    if ($base_rows === 0) {
+      try {
+        $this->insertBaseUserRow($uid, $name, $email, $status, $created, $changed, $access, $password);
+      }
+      catch (\Throwable $t) {
+        \Drupal::logger('txc_csv_imports')->error('Failed to insert base users row for UID @uid: @error', [
+          '@uid' => $uid,
+          '@error' => $t->getMessage(),
+        ]);
+        // Record but do not throw.
+        $this->recordError($uid, "Unable to create base user row: {$t->getMessage()}");
+        return;
+      }
+    }
+
         $update_fields = [
           'name' => $name,
           'mail' => $email,
+          'init' => $email,
           'status' => $status,
           'created' => $created,
           'changed' => $changed,
           'langcode' => 'en',
+          'access' => $access,
         ];
         if ($password) {
           $update_fields['pass'] = $password;
@@ -268,21 +343,23 @@ class TxcImportUsersCommands extends DrushCommands {
           ->condition('uid', $uid)
           ->execute();
         $this->updated++;
-        $this->printRowStatus('updated', "Updated user UID {$uid} ({$name})");
-      } else {
+      }
+      else {
+        $this->insertBaseUserRow($uid, $name, $email, $status, $created, $changed, $access, $password);
+        $this->existingUserIds[] = (int) $uid;
+
         $insert_fields = [
-          'uid' => $uid, // preserve original user ID
+          'uid' => $uid,
           'name' => $name,
           'mail' => $email,
+          'init' => $email,
           'status' => $status,
           'created' => $created,
           'changed' => $changed,
           'langcode' => 'en',
+          'access' => $access,
+          'default_langcode' => 1,
         ];
-        // Add 'access' field: use $data['access'] if present, else $changed
-        $insert_fields['access'] = isset($data['access']) ? (strtotime($data['access']) ?: $changed) : $changed;
-        // Add default_langcode field set to 1
-        $insert_fields['default_langcode'] = 1;
         if ($password) {
           $insert_fields['pass'] = $password;
         }
@@ -290,13 +367,11 @@ class TxcImportUsersCommands extends DrushCommands {
           ->fields($insert_fields)
           ->execute();
         $this->imported++;
-        $this->printRowStatus('new', "Imported user UID {$uid} ({$name})");
       }
-    } catch (\Exception $e) {
-      $this->errors++;
+    }
+    catch (\Exception $e) {
       $reason = "Error importing user UID {$uid}: {$e->getMessage()}";
-      $this->printRowStatus('skipped', $reason);
-      $this->logMissingUser($uid, $reason);
+      $this->recordError($uid, $reason);
       return;
     }
 
@@ -320,24 +395,31 @@ class TxcImportUsersCommands extends DrushCommands {
         \Drupal::database()->delete($table)
           ->condition('entity_id', $uid)
           ->execute();
-        // Insert new value
-        \Drupal::database()->insert($table)
-          ->fields([
+        // Insert new value if not empty.
+        if ($value !== NULL && $value !== '') {
+          $fields = [
             'bundle' => $bundle,
-            'deleted' => 0,
             'entity_id' => $uid,
-            'revision_id' => 0,
             'langcode' => $langcode,
             'delta' => 0,
-            $field . '_value' => $value,
-          ])
-          ->execute();
+          ];
+          $fields[$field . '_value'] = $value;
+          $schema = \Drupal::database()->schema();
+          if ($schema->fieldExists($table, 'deleted')) {
+            $fields['deleted'] = 0;
+          }
+          if ($schema->fieldExists($table, 'revision_id')) {
+            $fields['revision_id'] = 0;
+          }
+
+          \Drupal::database()->insert($table)
+            ->fields($fields)
+            ->execute();
+        }
       }
     } catch (\Exception $e) {
-      $this->errors++;
       $reason = "Error updating custom fields for user UID {$uid}: {$e->getMessage()}";
-      $this->printRowStatus('skipped', $reason);
-      $this->logMissingUser($uid, $reason);
+      $this->recordError($uid, $reason);
       return;
     }
 
@@ -354,6 +436,24 @@ class TxcImportUsersCommands extends DrushCommands {
           }
         }
       }
+      // Normalize, validate, and de-duplicate roles.
+      // 1) Drop roles that should never be explicitly stored for users.
+      $roles = array_filter($roles, function($r) {
+        $r = trim($r);
+        return $r !== '';
+      });
+      // 2) Validate against existing role IDs in the system.
+      $role_storage = \Drupal::entityTypeManager()->getStorage('user_role');
+      $existing_roles = $role_storage->loadMultiple();
+      $valid_role_ids = array_keys($existing_roles);
+      $roles = array_values(array_unique(array_filter($roles, function($r) use ($valid_role_ids) {
+        return in_array($r, $valid_role_ids, true);
+      })));
+      if (empty($roles)) {
+        // No valid explicit roles to assign; skip insertion loop.
+        // (Core will still treat users as authenticated.)
+        goto roles_done;
+      }
       // Remove any existing roles for this user
       if (\Drupal::database()->schema()->tableExists('user__roles')) {
         \Drupal::database()->delete('user__roles')
@@ -361,23 +461,53 @@ class TxcImportUsersCommands extends DrushCommands {
           ->execute();
         // Insert new roles
         $delta = 0;
+        $schema = \Drupal::database()->schema();
+        $hasDeleted   = $schema->fieldExists('user__roles', 'deleted');
+        $hasRevision  = $schema->fieldExists('user__roles', 'revision_id');
         foreach ($roles as $role_id) {
-          \Drupal::database()->insert('user__roles')
-            ->fields([
-              'entity_id' => $uid,
-              'roles_target_id' => $role_id,
-              'bundle' => 'user',
-              'langcode' => 'en',
-              'delta' => $delta++,
-            ])
-            ->execute();
+          $fields = [
+            'entity_id' => $uid,
+            'roles_target_id' => $role_id,
+            'bundle' => 'user',
+            'langcode' => 'en',
+            'delta' => $delta++,
+          ];
+          if ($hasDeleted) {
+            $fields['deleted'] = 0;
+          }
+          if ($hasRevision) {
+            $fields['revision_id'] = 0;
+          }
+
+          try {
+            \Drupal::database()->insert('user__roles')->fields($fields)->execute();
+          }
+          catch (\Exception $e) {
+            // If we assumed revision_id or deleted exist but they do not, retry without them.
+            $msg = $e->getMessage();
+            $retryFields = $fields;
+            $changed = false;
+            if (strpos($msg, 'Unknown column') !== FALSE || strpos($msg, 'no column named') !== FALSE) {
+              if (isset($retryFields['revision_id'])) { unset($retryFields['revision_id']); $changed = true; }
+              if (isset($retryFields['deleted'])) { unset($retryFields['deleted']); $changed = true; }
+            }
+            // If the DB complains that revision_id has no default, force add it.
+            if (strpos($msg, "doesn't have a default value") !== FALSE && !isset($retryFields['revision_id'])) {
+              $retryFields['revision_id'] = 0; $changed = true;
+            }
+            if ($changed) {
+              \Drupal::database()->insert('user__roles')->fields($retryFields)->execute();
+            }
+            else {
+              throw $e; // rethrow if not a schema mismatch we can correct
+            }
+          }
         }
       }
+roles_done:
     } catch (\Exception $e) {
-      $this->errors++;
       $reason = "Error updating roles for user UID {$uid}: {$e->getMessage()}";
-      $this->printRowStatus('skipped', $reason);
-      $this->logMissingUser($uid, $reason);
+      $this->recordError($uid, $reason);
       return;
     }
     // --- END: Role assignment logic ---
@@ -551,6 +681,96 @@ class TxcImportUsersCommands extends DrushCommands {
     }
   }
 
+  private function logSkippedUser(string $path, int $uid, string $reason, int $csvChanged, int $dbChanged): void {
+    $dir = dirname($path);
+    if (!is_dir($dir)) {
+      mkdir($dir, 0775, TRUE);
+    }
+
+    $is_new_file = !file_exists($path);
+    if (($handle = fopen($path, 'a')) === FALSE) {
+      return;
+    }
+
+    if ($is_new_file) {
+      fputcsv($handle, ['uid', 'reason', 'csv_changed', 'db_changed'], ';');
+    }
+
+    fputcsv($handle, [
+      $uid,
+      $reason,
+      $this->formatTimestamp($csvChanged),
+      $this->formatTimestamp($dbChanged),
+    ], ';');
+
+    fclose($handle);
+  }
+
+  private function getExistingUserChanged(int $uid): ?int {
+    $existing_changed = \Drupal::database()->select('users_field_data', 'u')
+      ->fields('u', ['changed'])
+      ->condition('uid', $uid)
+      ->range(0, 1)
+      ->execute()
+      ->fetchField();
+
+    if ($existing_changed === FALSE || $existing_changed === NULL) {
+      return NULL;
+    }
+
+    return (int) $existing_changed;
+  }
+
+  private function formatTimestamp(?int $timestamp): string {
+    if (!$timestamp) {
+      return 'n/a';
+    }
+    return gmdate('Y-m-d H:i:s', $timestamp);
+  }
+
+  private function recordError($userId, string $reason): void {
+    $this->errors++;
+    $message = trim($reason) ?: 'Unknown error';
+    $this->errorReasons[$message] = ($this->errorReasons[$message] ?? 0) + 1;
+    $this->printRowStatus('error', $message);
+    $this->logMissingUser($userId, $message);
+  }
+
+  private function insertBaseUserRow($uid, $name, $email, $status, $created, $changed, $access, ?string $password = NULL): void {
+    $fields = [
+      'uid' => $uid,
+      'uuid' => \Drupal::service('uuid')->generate(),
+      'langcode' => 'en',
+    ];
+
+    \Drupal::database()->insert('users')
+      ->fields($fields)
+      ->execute();
+  }
+
+  private function updateUserInitField(int $uid, string $email): int {
+    if ($email === '') {
+      return 0;
+    }
+    $query = \Drupal::database()->update('users_field_data')
+      ->fields(['init' => $email])
+      ->condition('uid', $uid)
+      ->condition(\Drupal::database()->condition('OR')
+        ->condition('init', NULL, 'IS NULL')
+        ->condition('init', '', '='));
+    return (int) $query->execute();
+  }
+
+  protected function filterBaseUserFields(array $fields): array {
+    $schema = \Drupal::database()->schema();
+    $filtered = [];
+    foreach ($fields as $key => $value) {
+      if ($schema->fieldExists('users', $key)) {
+        $filtered[$key] = $value;
+      }
+    }
+    return $filtered;
+  }
 
   private function loadErrorRecords($errorDirectory) {
     $errors = [];
@@ -558,15 +778,13 @@ class TxcImportUsersCommands extends DrushCommands {
     $output = new ConsoleOutput();
 
     if (!is_dir($errorDirectory)) {
-      \Drupal::logger('txc_csv_imports')->warning("Error directory not found: $errorDirectory");
-      $output->writeln("<error>Error directory not found: $errorDirectory </error>");
       return $errors;
     }
 
     $errorFiles = glob($errorDirectory . '*.csv');
     if (empty($errorFiles)) {
-      \Drupal::logger('txc_csv_imports')->warning("No error CSV files found in: $errorDirectory");
-      $output->writeln("<error>No error CSV files found in: $errorDirectory</error>");
+      \Drupal::logger('txc_csv_imports')->notice("No error CSV files found in: $errorDirectory");
+      $output->writeln("<info>No error CSV files found in: $errorDirectory</info>");
       return $errors;
     }
 
@@ -587,6 +805,25 @@ class TxcImportUsersCommands extends DrushCommands {
     }
 
     return $errors;
+  }
+
+  private function recordSkip($uid, string $detailReason, ?string $groupKey = NULL): void {
+    $this->skipped++;
+    $key = $groupKey ?? (trim($detailReason) !== '' ? $detailReason : 'Unspecified reason');
+    $this->skippedCounts[$key] = ($this->skippedCounts[$key] ?? 0) + 1;
+  }
+
+  private function printSkipSummary(ConsoleOutput $output): void {
+    if ($this->skipped === 0) {
+      $output->writeln('<comment>No skipped records.</comment>');
+      return;
+    }
+
+    $output->writeln("\n<comment>Skipped Records:</comment>");
+    ksort($this->skippedCounts);
+    foreach ($this->skippedCounts as $reason => $count) {
+      $output->writeln("  <comment>{$reason}: {$count}</comment>");
+    }
   }
 
   /**
@@ -620,6 +857,10 @@ class TxcImportUsersCommands extends DrushCommands {
       case 'skipped':
         $color = "\033[31m"; // Red
         $statusText = "Skipped record";
+        break;
+      case 'error':
+        $color = "\033[31m";
+        $statusText = "Error";
         break;
       case 'info':
         $clear = false;
