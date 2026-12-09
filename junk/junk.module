@@ -1,0 +1,30 @@
+<?php
+
+declare(strict_types=1);
+
+use Drupal\views\ViewExecutable;
+
+/**
+ * Implements hook_views_pre_view().
+ */
+function junk_views_pre_view(ViewExecutable $view, string $display_id, array &$args): void {
+  // Temporary PDF debug override for certificate logo placement.
+  if ($view->id() !== 'course_completion_certificates' || $display_id !== 'pdf_1') {
+    return;
+  }
+
+  $formats =& $view->display_handler->options['row']['options']['formats'];
+  if (empty($formats['field_image'])) {
+    return;
+  }
+
+  $fmt =& $formats['field_image'];
+  $fmt['position']['x'] = '76';
+  $fmt['position']['width'] = '58';
+  $fmt['position']['height'] = '13';
+  $fmt['text']['align'] = 'C';
+
+  // Keep HTML rendering enabled for current image field behavior.
+  $fmt['render']['is_html'] = 1;
+
+}

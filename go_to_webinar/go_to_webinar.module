@@ -9,6 +9,7 @@ use Drupal\node\NodeInterface;
 use Drupal\node\Entity\NodeType;
 use Drupal\field\Entity\FieldStorageConfig;
 use Drupal\field\Entity\FieldConfig;
+use Drupal\Core\Queue\QueueFactory;
 
 /**
  * Implements hook_entity_presave().
@@ -166,6 +167,18 @@ function go_to_webinar_entity_presave(EntityInterface $entity): void {
   }
   if (!empty($subjectParts)) {
     $subject = implode(' - ', $subjectParts);
+  }
+
+  $originalSubject = $subject;
+  $subject = go_to_webinar_truncate_subject($subject);
+  if ($subject !== $originalSubject) {
+    \Drupal::logger('go_to_webinar')->notice('Truncated GoTo webinar subject for node @title (@nid) from @original_length to @length characters. Original subject: @original', [
+      '@title' => $entity->label(),
+      '@nid' => $entity->id(),
+      '@original_length' => mb_strlen($originalSubject),
+      '@length' => mb_strlen($subject),
+      '@original' => $originalSubject,
+    ]);
   }
 
   $descriptionMain = '';
@@ -333,7 +346,18 @@ function go_to_webinar_entity_presave(EntityInterface $entity): void {
     \Drupal::messenger()->addStatus(\Drupal::translation()->translate('[ GoTo Webinar ] - SUCCESS: Webinar created (key: @key).', ['@key' => $createdKey]));
   }
   catch (\Throwable $e) {
-    // \Drupal::logger('go_to_webinar')->error('GoTo webinar creation failed for node @title: @message', ['@title' => $entity->label(), '@message' => $e->getMessage()]);
+    \Drupal::logger('go_to_webinar')->error('GoTo webinar creation failed for node @title (@nid). Bundle: @bundle. Subject length: @subject_length. Start: @start. End: @end. Timezone: @timezone. Organizer key preview: @organizer. Error: @message. Payload: @payload', [
+      '@title' => $entity->label(),
+      '@nid' => $entity->id(),
+      '@bundle' => $bundle,
+      '@subject_length' => mb_strlen($subject),
+      '@start' => $startUtcString ?? 'n/a',
+      '@end' => $endUtcString ?? 'n/a',
+      '@timezone' => $timezoneName ?? 'n/a',
+      '@organizer' => !empty($organizerKey) ? substr($organizerKey, 0, 6) . '…' : 'missing',
+      '@message' => $e->getMessage(),
+      '@payload' => isset($payload) ? json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) : 'n/a',
+    ]);
     \Drupal::messenger()->addError(\Drupal::translation()->translate('[ GoTo Webinar ] - ERROR: A webinar could not be created. Please contact a site administrator.'));
     if (\Drupal::currentUser()->hasPermission('administer site configuration') || \Drupal::currentUser()->hasPermission('administer nodes')) {
       \Drupal::messenger()->addError(\Drupal::translation()->translate('[ GoTo Webinar ] - ERROR: @message', ['@message' => $e->getMessage()]));
@@ -343,6 +367,176 @@ function go_to_webinar_entity_presave(EntityInterface $entity): void {
 
   if ($hasKeyField && !empty($response['webinarKey'])) {
     $entity->set('field_webinar_key', $response['webinarKey']);
+  }
+  if ($entity->hasField('field_webinar_id')) {
+    $entity->set('field_webinar_id', NULL);
+  }
+}
+
+/**
+ * Truncates a GoTo Webinar subject to the API limit.
+ */
+function go_to_webinar_truncate_subject(string $subject, int $limit = 128): string {
+  $subject = trim(preg_replace('/\s+/', ' ', $subject) ?: '');
+  if (mb_strlen($subject) <= $limit) {
+    return $subject;
+  }
+
+  return rtrim(mb_substr($subject, 0, $limit - 1)) . '…';
+}
+
+/**
+ * Extracts a usable GoTo webinar URL from create/verification responses.
+ */
+function go_to_webinar_extract_webinar_url(array $response): string {
+  $candidates = [
+    $response['registrationUrl'] ?? NULL,
+    $response['joinUrl'] ?? NULL,
+    $response['webinarUrl'] ?? NULL,
+    $response['_verification']['registrationUrl'] ?? NULL,
+    $response['_verification']['joinUrl'] ?? NULL,
+    $response['_verification']['webinarUrl'] ?? NULL,
+  ];
+
+  foreach ($candidates as $candidate) {
+    $candidate = trim((string) $candidate);
+    if ($candidate !== '' && preg_match('/^https?:\\/\\//i', $candidate)) {
+      return $candidate;
+    }
+  }
+
+  \Drupal::logger('go_to_webinar')->warning('GoTo webinar response did not include a usable webinar URL. Response keys: @keys; verification keys: @verification_keys', [
+    '@keys' => implode(', ', array_keys($response)),
+    '@verification_keys' => !empty($response['_verification']) && is_array($response['_verification']) ? implode(', ', array_keys($response['_verification'])) : 'none',
+  ]);
+  return '';
+}
+
+/**
+ * Ensures webinar recording link field exists on webinar content types.
+ */
+function go_to_webinar_ensure_webinar_recording_field(): void {
+  $fieldName = 'field_webinar_recording';
+  $bundles = [
+    'webinar_presentation' => TRUE,
+    'manufacturer_webinar' => FALSE,
+  ];
+
+  if (!FieldStorageConfig::loadByName('node', $fieldName)) {
+    FieldStorageConfig::create([
+      'field_name' => $fieldName,
+      'entity_type' => 'node',
+      'type' => 'link',
+      'settings' => [],
+      'cardinality' => 1,
+      'translatable' => TRUE,
+    ])->save();
+  }
+
+  foreach ($bundles as $bundle => $translatable) {
+    if (!NodeType::load($bundle)) {
+      continue;
+    }
+    if (!FieldConfig::loadByName('node', $bundle, $fieldName)) {
+      FieldConfig::create([
+        'field_name' => $fieldName,
+        'entity_type' => 'node',
+        'bundle' => $bundle,
+        'label' => 'Webinar Recording',
+        'description' => 'Link to the recording of the webinar. This should be completed with a link to the webinar recording on GoToWebinar after the webinar presentation has occurred.',
+        'required' => FALSE,
+        'translatable' => $translatable,
+        'settings' => [
+          'title' => 0,
+          'link_type' => 17,
+        ],
+      ])->save();
+    }
+
+    $formDisplayId = "node.{$bundle}.default";
+    $formDisplay = \Drupal::entityTypeManager()->getStorage('entity_form_display')->load($formDisplayId);
+    if (!$formDisplay) {
+      $formDisplay = \Drupal::entityTypeManager()->getStorage('entity_form_display')->create([
+        'id' => $formDisplayId,
+        'targetEntityType' => 'node',
+        'bundle' => $bundle,
+        'mode' => 'default',
+        'status' => TRUE,
+      ]);
+    }
+    if (!$formDisplay->getComponent($fieldName)) {
+      $formDisplay->setComponent($fieldName, [
+        'type' => 'link_default',
+        'weight' => 90,
+        'settings' => [
+          'placeholder_url' => '',
+          'placeholder_title' => '',
+        ],
+        'third_party_settings' => [],
+      ]);
+      $formDisplay->save();
+    }
+  }
+}
+
+/**
+ * Implements hook_cron().
+ *
+ * Processes queued GoTo Webinar batch imports so they can be scheduled
+ * via the cron jobs UI.
+ */
+function go_to_webinar_cron(): void {
+  $config = \Drupal::config('go_to_webinar.settings');
+  if ($config->get('batch_import_cron_enabled') === FALSE) {
+    return;
+  }
+  $queue = \Drupal::queue('go_to_webinar_batch_import');
+  $worker = \Drupal::service('plugin.manager.queue_worker')->createInstance('go_to_webinar_batch_import');
+
+  // Safety limit to avoid long cron runs; adjust if needed.
+  $limit = (int) ($config->get('batch_import_cron_limit') ?? 10);
+  if ($limit < 1) {
+    $limit = 1;
+  }
+  $processed = 0;
+  $leaseTime = 60;
+
+  while ($processed < $limit && ($item = $queue->claimItem($leaseTime))) {
+    try {
+      $worker->processItem($item->data);
+      $queue->deleteItem($item);
+    }
+    catch (\Throwable $e) {
+      // Release the item so it can be retried on the next cron run.
+      $queue->releaseItem($item);
+      \Drupal::logger('go_to_webinar')->error('Batch import cron failed: @message', [
+        '@message' => $e->getMessage(),
+      ]);
+    }
+    $processed++;
+  }
+
+  // Run GoTo Webinar API imports for sessions that ended 2+ hours ago.
+  $apiEnabled = $config->get('api_import_cron_enabled');
+  if ($apiEnabled !== FALSE) {
+    $apiLimit = (int) ($config->get('api_import_cron_limit') ?? 5);
+    if ($apiLimit < 1) {
+      $apiLimit = 1;
+    }
+    $minAgeHours = (int) ($config->get('api_import_min_age_hours') ?? 2);
+    if ($minAgeHours < 1) {
+      $minAgeHours = 2;
+    }
+    $lookbackHours = (int) ($config->get('api_import_lookback_hours') ?? 168);
+    if ($lookbackHours < 1) {
+      $lookbackHours = 168;
+    }
+    $summary = \Drupal::service('go_to_webinar.api_importer')->run($apiLimit, $minAgeHours, $lookbackHours);
+    \Drupal::logger('go_to_webinar')->info('GTW API import cron summary: imported @imported, skipped @skipped, errors @errors.', [
+      '@imported' => (int) ($summary['imported'] ?? 0),
+      '@skipped' => (int) ($summary['skipped'] ?? 0),
+      '@errors' => (int) ($summary['errors'] ?? 0),
+    ]);
   }
 }
 
@@ -429,7 +623,12 @@ function go_to_webinar_batch_field_definitions(): array {
   return [
     'field_webinar_key' => [
       'type' => 'string',
-      'label' => 'Webinar Key',
+      'label' => 'Webinar ID',
+      'storage' => ['max_length' => 128],
+    ],
+    'field_webinar_id' => [
+      'type' => 'string',
+      'label' => 'Webinar ID',
       'storage' => ['max_length' => 128],
     ],
     'field_webinar_title' => [
@@ -445,6 +644,11 @@ function go_to_webinar_batch_field_definitions(): array {
     'field_presenter' => [
       'type' => 'string',
       'label' => 'Presenter',
+      'storage' => ['max_length' => 512],
+    ],
+    'field_sponsor_provider' => [
+      'type' => 'string',
+      'label' => 'Sponsor / Provider',
       'storage' => ['max_length' => 512],
     ],
     'field_display_date' => [
@@ -490,6 +694,18 @@ function go_to_webinar_batch_field_definitions(): array {
       'type' => 'string',
       'label' => 'Batch Label',
       'storage' => ['max_length' => 255],
+    ],
+    'field_batch_source' => [
+      'type' => 'list_string',
+      'label' => 'Batch Source',
+      'storage' => [
+        'allowed_values' => [
+          'imported_csv' => 'Imported CSV',
+          'gtw_api_import' => 'GTA api import',
+          'manual' => 'Manual',
+        ],
+      ],
+      'settings' => ['default_value' => [['value' => 'manual']]],
     ],
     'field_batch_approver' => [
       'type' => 'entity_reference',
@@ -585,6 +801,26 @@ function go_to_webinar_ensure_batch_content_type(): void {
   foreach (go_to_webinar_batch_field_definitions() as $field_name => $definition) {
     go_to_webinar_create_field($type_id, $field_name, $definition);
   }
+
+  // Ensure the batch status field has the "queued" option.
+  $storage = \Drupal\field\Entity\FieldStorageConfig::loadByName('node', 'field_batch_status');
+  if ($storage) {
+    $allowed = $storage->getSetting('allowed_values') ?? [];
+    if (!isset($allowed['queued'])) {
+      $allowed['queued'] = 'Queued';
+      $storage->setSetting('allowed_values', $allowed);
+      $storage->save();
+    }
+  }
+  $config = \Drupal\field\Entity\FieldConfig::loadByName('node', $type_id, 'field_batch_status');
+  if ($config) {
+    $allowed = $config->getSetting('allowed_values') ?? [];
+    if (!isset($allowed['queued'])) {
+      $allowed['queued'] = 'Queued';
+      $config->setSetting('allowed_values', $allowed);
+      $config->save();
+    }
+  }
 }
 
 /**
@@ -615,7 +851,7 @@ function go_to_webinar_ensure_attendee_content_type(): void {
       'settings' => [
         'handler' => 'default',
         'handler_settings' => [
-          'target_bundles' => ['webinar_attendance_batch_item' => 'webinar_attendance_batch_item'],
+          'target_bundles' => [WebinarBatchStorage::BUNDLE => WebinarBatchStorage::BUNDLE],
         ],
       ],
     ],
@@ -1260,6 +1496,7 @@ function go_to_webinar_update_9010(): string {
         'first_name' => ['type' => 'varchar', 'length' => 255, 'not null' => FALSE],
         'last_name' => ['type' => 'varchar', 'length' => 255, 'not null' => FALSE],
         'email' => ['type' => 'varchar', 'length' => 255, 'not null' => TRUE, 'default' => ''],
+        'source' => ['type' => 'varchar', 'length' => 255, 'not null' => FALSE],
         'minutes' => ['type' => 'int', 'not null' => TRUE, 'default' => 0],
         'score' => ['type' => 'int', 'not null' => TRUE, 'default' => 0],
         'status' => ['type' => 'varchar', 'length' => 32, 'not null' => TRUE, 'default' => 'pending'],
@@ -1298,6 +1535,207 @@ function go_to_webinar_update_9010(): string {
 }
 
 /**
+ * Add source column to attendee storage table.
+ */
+function go_to_webinar_update_9011(): string {
+  $connection = \Drupal::database();
+  $schema = $connection->schema();
+  $table = 'go_to_webinar_attendee';
+  if (!$schema->tableExists($table)) {
+    return t('Attendee table does not exist; no source column added.');
+  }
+  if ($schema->fieldExists($table, 'source')) {
+    return t('Attendee table already has source column.');
+  }
+  $schema->addField($table, 'source', [
+    'type' => 'varchar',
+    'length' => 255,
+    'not null' => FALSE,
+  ]);
+  return t('Added source column to attendee table.');
+}
+
+/**
+ * Point attendee batch reference to the current batch bundle.
+ */
+function go_to_webinar_update_9012(): string {
+  $field = FieldConfig::loadByName('node', 'webinar_attendee', 'field_batch_ref');
+  if (!$field) {
+    return t('field_batch_ref not found on webinar_attendee.');
+  }
+  $settings = $field->getSetting('handler_settings') ?? [];
+  $settings['target_bundles'] = [WebinarBatchStorage::BUNDLE => WebinarBatchStorage::BUNDLE];
+  $field->setSetting('handler_settings', $settings);
+  $field->save();
+  return t('Updated field_batch_ref to reference event attendance batches.');
+}
+
+/**
+ * Add batch source field to attendance batch content type.
+ */
+function go_to_webinar_update_9013(): string {
+  $bundle = WebinarBatchStorage::BUNDLE;
+  if (!NodeType::load($bundle)) {
+    return t('Batch content type missing; batch source field not created.');
+  }
+  if (FieldConfig::loadByName('node', $bundle, 'field_batch_source')) {
+    return t('field_batch_source already exists.');
+  }
+  $definitions = go_to_webinar_batch_field_definitions();
+  $definition = $definitions['field_batch_source'] ?? NULL;
+  if (!$definition) {
+    return t('field_batch_source definition missing.');
+  }
+  go_to_webinar_create_field($bundle, 'field_batch_source', $definition);
+  return t('Added field_batch_source to attendance batch.');
+}
+
+/**
+ * Create batch log table for transcript entries.
+ */
+function go_to_webinar_update_9014(): string {
+  $schema = \Drupal::database()->schema();
+  $table = 'go_to_webinar_batch_log';
+  if ($schema->tableExists($table)) {
+    return t('Batch log table already exists.');
+  }
+  $definition = NULL;
+  if (function_exists('go_to_webinar_schema')) {
+    $tables = go_to_webinar_schema();
+    $definition = $tables[$table] ?? NULL;
+  }
+  if (!$definition) {
+    $definition = [
+      'description' => 'Stores activity logs for webinar attendance batches.',
+      'fields' => [
+        'id' => ['type' => 'serial', 'unsigned' => TRUE, 'not null' => TRUE],
+        'batch_id' => ['type' => 'int', 'unsigned' => TRUE, 'not null' => TRUE],
+        'uid' => ['type' => 'int', 'unsigned' => TRUE, 'not null' => TRUE, 'default' => 0],
+        'action' => ['type' => 'varchar', 'length' => 64, 'not null' => TRUE, 'default' => ''],
+        'message' => ['type' => 'text', 'size' => 'big', 'not null' => FALSE],
+        'context' => ['type' => 'text', 'size' => 'big', 'not null' => FALSE],
+        'created' => ['type' => 'int', 'not null' => TRUE, 'default' => 0],
+      ],
+      'primary key' => ['id'],
+      'indexes' => [
+        'batch_id' => ['batch_id'],
+        'uid' => ['uid'],
+        'action' => ['action'],
+        'created' => ['created'],
+      ],
+    ];
+  }
+  $schema->createTable($table, $definition);
+  return t('Created batch log table.');
+}
+
+/**
+ * Add webinar ID field to attendance batches and backfill from webinar key.
+ */
+function go_to_webinar_update_9015(): string {
+  $bundle = WebinarBatchStorage::BUNDLE;
+  if (!NodeType::load($bundle)) {
+    return t('Batch content type missing; webinar ID field not created.');
+  }
+  if (!FieldConfig::loadByName('node', $bundle, 'field_webinar_id')) {
+    $definitions = go_to_webinar_batch_field_definitions();
+    $definition = $definitions['field_webinar_id'] ?? NULL;
+    if ($definition) {
+      go_to_webinar_create_field($bundle, 'field_webinar_id', $definition);
+    }
+  }
+
+  $storage = \Drupal::entityTypeManager()->getStorage('node');
+  $nids = $storage->getQuery()
+    ->condition('type', $bundle)
+    ->accessCheck(FALSE)
+    ->execute();
+  if (empty($nids)) {
+    return t('No batches to backfill webinar ID.');
+  }
+  $nodes = $storage->loadMultiple($nids);
+  $updated = 0;
+  foreach ($nodes as $node) {
+    if (!$node->hasField('field_webinar_id')) {
+      continue;
+    }
+    if (!$node->get('field_webinar_id')->isEmpty()) {
+      continue;
+    }
+    $key = $node->hasField('field_webinar_key') ? (string) ($node->get('field_webinar_key')->value ?? '') : '';
+    if ($key === '') {
+      continue;
+    }
+    $node->set('field_webinar_id', $key);
+    $node->save();
+    $updated++;
+  }
+  return t('Added webinar ID field and backfilled @count batches.', ['@count' => $updated]);
+}
+
+/**
+ * Swap webinar ID/key values where the key contains dashes on select bundles.
+ */
+function go_to_webinar_update_9016(array &$sandbox): string {
+  $bundles = ['manufacturer_webinar', 'webinar_presentation'];
+  $storage = \Drupal::entityTypeManager()->getStorage('node');
+
+  if (!isset($sandbox['nids'])) {
+    $sandbox['nids'] = $storage->getQuery()
+      ->condition('type', $bundles, 'IN')
+      ->condition('field_webinar_key', '%-%', 'LIKE')
+      ->accessCheck(FALSE)
+      ->execute();
+    $sandbox['total'] = count($sandbox['nids']);
+    $sandbox['processed'] = 0;
+    $sandbox['updated'] = 0;
+  }
+
+  if (empty($sandbox['nids'])) {
+    $sandbox['#finished'] = 1;
+    return t('No webinar ID/key swaps were needed.');
+  }
+
+  $limit = 25;
+  $batch = array_splice($sandbox['nids'], 0, $limit);
+  $nodes = $storage->loadMultiple($batch);
+
+  foreach ($nodes as $node) {
+    $sandbox['processed']++;
+    if (!$node->hasField('field_webinar_id') || !$node->hasField('field_webinar_key')) {
+      continue;
+    }
+    $key = (string) ($node->get('field_webinar_key')->value ?? '');
+    $id = (string) ($node->get('field_webinar_id')->value ?? '');
+    if ($key === '' || $id === '') {
+      continue;
+    }
+    if (strpos($key, '-') === FALSE) {
+      continue;
+    }
+    if (strpos($id, '-') !== FALSE) {
+      continue;
+    }
+    $node->set('field_webinar_id', $key);
+    $node->set('field_webinar_key', $id);
+    $node->save();
+    $sandbox['updated']++;
+  }
+
+  $total = max(1, (int) $sandbox['total']);
+  $sandbox['#finished'] = min(1, $sandbox['processed'] / $total);
+
+  if ($sandbox['#finished'] >= 1) {
+    return t('Swapped webinar ID/key for @count nodes.', ['@count' => $sandbox['updated']]);
+  }
+
+  return t('Processed @count of @total nodes for webinar ID/key swap.', [
+    '@count' => $sandbox['processed'],
+    '@total' => $sandbox['total'],
+  ]);
+}
+
+/**
  * Convert an attendee node into a table row definition.
  */
 function go_to_webinar_convert_attendee_node(NodeInterface $node): array {
@@ -1330,5 +1768,112 @@ function go_to_webinar_convert_attendee_node(NodeInterface $node): array {
     'quiz_result_id' => (int) ($node->get('field_quiz_result')->target_id ?? 0) ?: NULL,
     'created' => (int) $node->getCreatedTime(),
     'changed' => (int) $node->getChangedTime(),
+  ];
+}
+
+/**
+ * Implements hook_entity_autocomplete_matches_alter().
+ */
+function go_to_webinar_entity_autocomplete_matches_alter(array &$matches, array $context): void {
+  if (
+    ($context['target_type'] ?? '') !== 'user'
+    || empty($context['selection_settings']['go_to_webinar_user_label'])
+  ) {
+    return;
+  }
+
+  $uids = [];
+  foreach ($matches as $match) {
+    if (!is_array($match)) {
+      continue;
+    }
+    $value = (string) ($match['value'] ?? '');
+    if (preg_match('/\\((\\d+)\\)$/', $value, $m)) {
+      $uids[] = (int) $m[1];
+    }
+  }
+  $uids = array_values(array_unique(array_filter($uids)));
+  if (empty($uids)) {
+    return;
+  }
+
+  $users = \Drupal::entityTypeManager()->getStorage('user')->loadMultiple($uids);
+  $output = [];
+  foreach ($matches as $match) {
+    if (!is_array($match)) {
+      $output[] = $match;
+      continue;
+    }
+    $value = (string) ($match['value'] ?? '');
+    if (!preg_match('/\\((\\d+)\\)$/', $value, $m)) {
+      $output[] = $match;
+      continue;
+    }
+    $uid = (int) $m[1];
+    $user = $users[$uid] ?? NULL;
+    if (!$user) {
+      $output[] = $match;
+      continue;
+    }
+    $name = go_to_webinar_get_user_name_parts($user);
+    $displayName = trim($name['first'] . ' ' . $name['last']);
+    if ($displayName === '') {
+      $displayName = $user->getDisplayName() ?: $user->getAccountName();
+    }
+    $email = $user->getEmail() ?? '';
+    $label = $displayName . ' | uid ' . $uid . ' | ' . $email;
+    $output[] = [
+      'label' => $label,
+      'value' => $label . ' (' . $uid . ')',
+    ];
+  }
+  $matches = $output;
+}
+
+/**
+ * Resolve a user's first and last name from user/profile fields.
+ */
+function go_to_webinar_get_user_name_parts(EntityInterface $user): array {
+  $first = '';
+  $last = '';
+
+  if ($user->hasField('field_first_name') && !$user->get('field_first_name')->isEmpty()) {
+    $first = (string) $user->get('field_first_name')->value;
+  }
+  if ($user->hasField('field_last_name') && !$user->get('field_last_name')->isEmpty()) {
+    $last = (string) $user->get('field_last_name')->value;
+  }
+
+  if ((!$first || !$last) && \Drupal::moduleHandler()->moduleExists('profile')) {
+    $connection = \Drupal::database();
+    $profileIds = $connection->select('profile', 'p')
+      ->fields('p', ['profile_id'])
+      ->condition('p.uid', $user->id())
+      ->condition('p.type', 'contact_information')
+      ->execute()
+      ->fetchCol();
+    if (!empty($profileIds)) {
+      if (!$first) {
+        $first = (string) $connection->select('profile__field_first_name', 'fn')
+          ->fields('fn', ['field_first_name_value'])
+          ->condition('fn.entity_id', $profileIds, 'IN')
+          ->range(0, 1)
+          ->execute()
+          ->fetchField();
+      }
+      if (!$last) {
+        $last = (string) $connection->select('profile__field_last_name', 'ln')
+          ->fields('ln', ['field_last_name_value'])
+          ->condition('ln.entity_id', $profileIds, 'IN')
+          ->range(0, 1)
+          ->execute()
+          ->fetchField();
+      }
+    }
+  }
+
+  return [
+    'first' => $first,
+    'last' => $last,
   ];
 }

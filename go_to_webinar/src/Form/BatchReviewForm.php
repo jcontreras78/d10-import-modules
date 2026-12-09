@@ -4,6 +4,8 @@ namespace Drupal\go_to_webinar\Form;
 
 use Drupal\Component\Serialization\Json;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
+use Drupal\Core\Access\AccessResult;
+use Drupal\Core\Session\AccountInterface;
 use Drupal\Core\Form\FormBase;
 use Drupal\Core\Form\FormStateInterface;
 use Drupal\Core\Link;
@@ -26,7 +28,7 @@ class BatchReviewForm extends FormBase {
    * Toggle to display the Approve & import UI and sensitive bulk actions.
    * Set to TRUE to show the approval/import button and import/delete bulk ops.
    */
-  protected const DISPLAY_APPROVAL_IMPORT = FALSE;
+  protected const DISPLAY_APPROVAL_IMPORT = TRUE;
 
   /**
    * Toggle a per-attendee debug row in the listing.
@@ -69,13 +71,13 @@ class BatchReviewForm extends FormBase {
   /**
    * Title callback.
    */
-  public static function title(?string $webinar_id = NULL): string {
-    if ($webinar_id === NULL || $webinar_id === '') {
+  public static function title(?int $batch = NULL): string {
+    if ($batch === NULL || $batch === 0) {
       // Fallback title when route arguments are not present (e.g., breadcrumbs
       // resolving parent paths during unrelated routes like delete forms).
       return (string) \Drupal::translation()->translate('Webinar batch');
     }
-    $record = static::loadBatchByIdentifierStatic($webinar_id);
+    $record = static::loadBatchByIdStatic($batch);
     if (!$record) {
       throw new NotFoundHttpException();
     }
@@ -83,10 +85,37 @@ class BatchReviewForm extends FormBase {
   }
 
   /**
+   * Custom access callback for batch review page.
+   */
+  public static function access(AccountInterface $account, ?int $batch = NULL): AccessResult {
+    if ($batch === NULL || $batch === 0) {
+      return AccessResult::forbidden()->addCacheContexts(['user.roles']);
+    }
+    $roles = $account->getRoles();
+    if (in_array('administrator', $roles, TRUE) || in_array('staff', $roles, TRUE)) {
+      return AccessResult::allowed()->addCacheContexts(['user.roles']);
+    }
+    $batchNode = static::loadBatchByIdStatic((int) $batch);
+    if (!$batchNode || !$batchNode->hasField('field_batch_source')) {
+      return AccessResult::forbidden()->addCacheContexts(['user']);
+    }
+    $source = strtolower((string) $batchNode->get('field_batch_source')->value);
+    if ($source !== 'manual') {
+      return AccessResult::forbidden()->addCacheContexts(['user']);
+    }
+    $webinarId = (string) ($batchNode->get('field_webinar_id')->value ?? '');
+    if ($webinarId === '') {
+      return AccessResult::forbidden()->addCacheContexts(['user']);
+    }
+    $hasResult = static::hasQuizResultForWebinar($account->id(), $webinarId);
+    return AccessResult::allowedIf($hasResult)->addCacheContexts(['user']);
+  }
+
+  /**
    * {@inheritdoc}
    */
-  public function buildForm(array $form, FormStateInterface $form_state, string $webinar_id = NULL) {
-    $this->batchNode = $this->loadBatchByIdentifier($webinar_id);
+  public function buildForm(array $form, FormStateInterface $form_state, int $batch = NULL) {
+    $this->batchNode = $this->loadBatchById($batch);
     if (!$this->batchNode) {
       throw new NotFoundHttpException();
     }
@@ -99,8 +128,8 @@ class BatchReviewForm extends FormBase {
     $direction = $request->query->get('direction');
     $isDefaultSort = empty($sort);
     if ($isDefaultSort) {
-      $sort = 'status';
-      $direction = 'asc';
+      $sort = 'minutes';
+      $direction = 'desc';
     }
     else {
       $direction = strtolower($direction) === 'desc' ? 'desc' : 'asc';
@@ -111,12 +140,15 @@ class BatchReviewForm extends FormBase {
     }
 
     $attendees = array_values($attendees);
-    $forceStatusGrouping = $isDefaultSort && ($sort === 'status');
-    usort($attendees, function ($a, $b) use ($sort, $direction, $forceStatusGrouping) {
-      return $this->compareAttendees($a, $b, $sort, $direction, $forceStatusGrouping);
+    usort($attendees, function ($a, $b) use ($sort, $direction, $isDefaultSort) {
+      if ($isDefaultSort) {
+        return $this->compareDefaultAttendees($a, $b);
+      }
+      return $this->compareAttendees($a, $b, $sort, $direction);
     });
 
     $readyCount = 0;
+    $totalCount = count($attendees);
     $nonStaff = [];
     $attendedCount = 0;
     foreach ($attendees as $attendee) {
@@ -138,9 +170,9 @@ class BatchReviewForm extends FormBase {
       $presentation = $this->batchNode->get('field_webinar_presentation')->entity;
     }
     if (!$presentation) {
-      $webinarKey = $this->batchNode->get('field_webinar_key')->value ?? '';
-      if (!empty($webinarKey)) {
-        $presentation = \Drupal::service('go_to_webinar.batch_storage')->loadPresentationByWebinarId($webinarKey);
+      $webinarId = $this->batchNode->get('field_webinar_id')->value ?? '';
+      if (!empty($webinarId)) {
+        $presentation = \Drupal::service('go_to_webinar.batch_storage')->loadPresentationByWebinarId($webinarId);
       }
     }
     if ($presentation instanceof \Drupal\node\NodeInterface) {
@@ -174,14 +206,43 @@ class BatchReviewForm extends FormBase {
     $form['#attached']['library'][] = 'go_to_webinar/batch_review';
 
     $webinarTitle = $this->batchNode->get('field_webinar_title')->value ?? $this->t('Untitled');
+    $groupManagerDisplay = $this->t('n/a');
+    if ($this->batchNode->hasField('field_group_manager') && !$this->batchNode->get('field_group_manager')->isEmpty()) {
+      $gm = $this->batchNode->get('field_group_manager')->entity;
+      if ($gm) {
+        $first = '';
+        $last = '';
+        if (\Drupal::moduleHandler()->moduleExists('profile')) {
+          $profiles = $this->entityTypeManager->getStorage('profile')->loadByProperties([
+            'uid' => $gm->id(),
+            'type' => 'contact_information',
+          ]);
+          $profile = $profiles ? reset($profiles) : NULL;
+          if ($profile) {
+            if ($profile->hasField('field_first_name') && !$profile->get('field_first_name')->isEmpty()) {
+              $first = (string) $profile->get('field_first_name')->value;
+            }
+            if ($profile->hasField('field_last_name') && !$profile->get('field_last_name')->isEmpty()) {
+              $last = (string) $profile->get('field_last_name')->value;
+            }
+          }
+        }
+        $name = trim($first . ' ' . $last);
+        if ($name === '') {
+          $name = $gm->getEmail() ?: $gm->getDisplayName();
+        }
+        $groupManagerDisplay = Link::fromTextAndUrl($name, $gm->toUrl())->toString();
+      }
+    }
     $summaryItems = [
-      [$this->t('Webinar ID'), $this->batchNode->get('field_webinar_key')->value ?? $this->t('n/a')],
+      [$this->t('Webinar ID'), $this->batchNode->get('field_webinar_id')->value ?? $this->t('n/a')],
       [$this->t('Node ID'), (int) $this->batchNode->id()],
+      [$this->t('Group Manager'), $groupManagerDisplay],
       [$this->t('Registered'), $this->batchNode->get('field_registered_total')->value ?? $this->t('n/a')],
       [$this->t('Attended (minutes > 0)'), $attendedCount],
       [$this->t('Attendees (excl. staff)'), count($nonStaff)],
       [$this->t('Start time'), $startTimeFormatted],
-      [$this->t('Duration'), $durationFormatted],
+      // [$this->t('Duration'), $durationFormatted],
       [$this->t('Rows ready'), $this->t('@ready / @total', ['@ready' => $readyCount, '@total' => count($attendees)])],
     ];
 
@@ -205,20 +266,43 @@ class BatchReviewForm extends FormBase {
       '#type' => 'container',
       '#attributes' => ['class' => ['go-to-webinar-batch-actions']],
     ];
-    if (self::DISPLAY_APPROVAL_IMPORT) {
-      $approveLink = Link::fromTextAndUrl($this->t('Approve & import batch'), Url::fromRoute('go_to_webinar.approve_batch', ['batch' => (int) $this->batchNode->id()]))->toRenderable();
+    $batchStatus = '';
+    if ($this->batchNode->hasField('field_batch_status') && !$this->batchNode->get('field_batch_status')->isEmpty()) {
+      $batchStatus = strtolower((string) $this->batchNode->get('field_batch_status')->value);
+    }
+    if ($batchStatus === 'queued') {
+      $form['actions']['queue_notice'] = [
+        '#type' => 'container',
+        '#attributes' => ['class' => ['messages', 'messages--status']],
+        'text' => [
+          '#markup' => $this->t('Queued for cron import.'),
+        ],
+      ];
+      $form['actions']['remove_queue'] = [
+        '#type' => 'link',
+        '#title' => $this->t('Remove from queue'),
+        '#url' => Url::fromRoute('go_to_webinar.batch_remove_queue', ['batch' => (int) $this->batchNode->id()]),
+        '#attributes' => [
+          'class' => ['button', 'button--danger'],
+        ],
+      ];
+    }
+    if (self::DISPLAY_APPROVAL_IMPORT && $this->canApproveBatch() && $readyCount === $totalCount && $totalCount > 0 && $batchStatus !== 'imported') {
+      if ($batchStatus !== 'queued') {
+        $queueLink = Link::fromTextAndUrl($this->t('Add to import queue'), Url::fromRoute('go_to_webinar.batch_add_queue', ['batch' => (int) $this->batchNode->id()]))->toRenderable();
+        $queueLink['#attributes']['class'][] = 'button';
+        $form['actions']['queue'] = $queueLink;
+      }
+      $approveLink = Link::fromTextAndUrl($this->t('Run import now'), Url::fromRoute('go_to_webinar.approve_batch', ['batch' => (int) $this->batchNode->id()]))->toRenderable();
       $approveLink['#attributes']['class'][] = 'button';
       $approveLink['#attributes']['class'][] = 'button--primary';
       $form['actions']['approve'] = $approveLink;
     }
-    if ($readyCount === 0) {
-      $form['actions']['notice'] = [
-        '#type' => 'container',
-        '#attributes' => ['class' => ['go-to-webinar-approve-disabled', 'messages', 'messages--warning']],
-        'text' => [
-          '#markup' => $this->t('No attendees are marked Ready. Importing now will attempt quiz results for all rows, creating Drupal users as needed.'),
-        ],
-      ];
+    if (self::DISPLAY_APPROVAL_IMPORT && $this->canApproveBatch() && $batchStatus === 'imported') {
+      $revertLink = Link::fromTextAndUrl($this->t('Revert quiz results'), Url::fromRoute('go_to_webinar.revert_batch', ['batch' => (int) $this->batchNode->id()]))->toRenderable();
+      $revertLink['#attributes']['class'][] = 'button';
+      $revertLink['#attributes']['class'][] = 'button--danger';
+      $form['actions']['revert'] = $revertLink;
     }
 
     $form['summary'] = [
@@ -232,20 +316,20 @@ class BatchReviewForm extends FormBase {
       ],
     ];
 
-    $identifier = $this->batchNode->get('field_webinar_key')->value ?? (string) $this->batchNode->id();
-    $form['batch_id'] = ['#type' => 'value', '#value' => (int) $this->batchNode->id()];
-    $form['batch_label'] = ['#type' => 'value', '#value' => $identifier];
+    $batchId = (int) $this->batchNode->id();
+    $form['batch_id'] = ['#type' => 'value', '#value' => $batchId];
+    $form['batch_label'] = ['#type' => 'value', '#value' => (string) $batchId];
 
     $form['bulk_top'] = $this->buildBulkActions('top');
     $header = [
-      'status' => $this->buildSortHeader('status', $this->t('Status'), $sort, $direction, $identifier),
-      'nid' => $this->t('NID'),
-      'attendee' => $this->buildSortHeader('attendee', $this->t('Attendee'), $sort, $direction, $identifier),
-      'email' => $this->buildSortHeader('email', $this->t('Email'), $sort, $direction, $identifier),
-      'rating' => $this->t('GoTo rating'),
+      'status' => $this->buildSortHeader('status', $this->t('Status'), $sort, $direction, $batchId),
+      // 'nid' => $this->t('AID'),
+      'attendee' => $this->buildSortHeader('attendee', $this->t('Attendee'), $sort, $direction, $batchId),
+      'email' => $this->buildSortHeader('email', $this->t('Email'), $sort, $direction, $batchId),
+      // 'rating' => $this->t('GoTo rating'),
       'attended' => $this->t('Attended'),
-      'minutes' => $this->buildSortHeader('minutes', $this->t('Minutes'), $sort, $direction, $identifier),
-      'updated' => $this->buildSortHeader('updated', $this->t('Last updated'), $sort, $direction, $identifier),
+      'minutes' => $this->buildSortHeader('minutes', $this->t('Minutes'), $sort, $direction, $batchId),
+      'updated' => $this->buildSortHeader('updated', $this->t('Last updated'), $sort, $direction, $batchId),
       'user' => $this->t('User'),
       'actions' => [
         'data' => $this->t('Actions'),
@@ -267,6 +351,51 @@ class BatchReviewForm extends FormBase {
 
     $form['bulk_bottom'] = $this->buildBulkActions('bottom');
 
+    $batchStatus = '';
+    if ($this->batchNode->hasField('field_batch_status') && !$this->batchNode->get('field_batch_status')->isEmpty()) {
+      $batchStatus = strtolower((string) $this->batchNode->get('field_batch_status')->value);
+    }
+    $hasImported = FALSE;
+    foreach ($attendees as $attendee) {
+      if (!empty($attendee['quiz_result_id']) || strtolower($attendee['status'] ?? '') === 'imported') {
+        $hasImported = TRUE;
+        break;
+      }
+    }
+    if ($batchStatus !== 'imported' && !$hasImported) {
+      $form['delete_batch'] = [
+        '#type' => 'container',
+        '#attributes' => [
+          'class' => ['go-to-webinar-batch-delete'],
+          'style' => 'text-align: left;',
+        ],
+        'link' => [
+          '#type' => 'link',
+          '#title' => $this->t('Delete batch'),
+          '#url' => Url::fromRoute('go_to_webinar.batch_delete_form', ['batch' => (int) $this->batchNode->id()]),
+          '#attributes' => ['class' => ['button', 'button--danger']],
+        ],
+      ];
+    }
+
+    $form['view_history'] = [
+      '#type' => 'container',
+      '#attributes' => [
+        'class' => ['go-to-webinar-batch-history'],
+        'style' => 'text-align: right;',
+      ],
+      'link' => [
+        '#type' => 'link',
+        '#title' => $this->t('View history logs'),
+        '#url' => Url::fromRoute('go_to_webinar.batch_log', ['batch' => (int) $this->batchNode->id()]),
+        '#attributes' => [
+          'class' => ['button', 'use-ajax'],
+          'data-dialog-type' => 'modal',
+          'data-dialog-options' => Json::encode(['width' => 1100]),
+        ],
+      ],
+    ];
+
     return $form;
   }
 
@@ -282,16 +411,22 @@ class BatchReviewForm extends FormBase {
     $submitName = 'apply_' . $position;
 
     if ($position === 'top') {
-      $container['add_attendee'] = [
-        '#type' => 'link',
-        '#title' => $this->t('Add attendee'),
-        '#url' => Url::fromRoute('go_to_webinar.batch_attendee_edit', ['batch' => (int) $this->batchNode->id(), 'attendee' => 0]),
-        '#attributes' => [
-          'class' => ['button', 'use-ajax', 'go-to-webinar-add-attendee'],
-          'data-dialog-type' => 'modal',
-          'data-dialog-options' => Json::encode(['width' => 700]),
-        ],
-      ];
+      if ($this->canAddAttendees()) {
+        $container['add_attendee'] = [
+          '#type' => 'link',
+          '#title' => $this->t('Add attendee'),
+          '#url' => Url::fromRoute('go_to_webinar.batch_attendee_edit', ['batch' => (int) $this->batchNode->id(), 'attendee' => 0]),
+          '#attributes' => [
+            'class' => ['button', 'use-ajax', 'go-to-webinar-add-attendee'],
+            'data-dialog-type' => 'modal',
+            'data-dialog-options' => Json::encode(['width' => 700]),
+          ],
+        ];
+      }
+    }
+
+    if (!$this->canApproveBatch()) {
+      return $container;
     }
 
     $container[$selectName] = [
@@ -358,6 +493,11 @@ class BatchReviewForm extends FormBase {
             '@count' => $summary['reset'],
             '@list' => implode(', ', $ids),
           ]));
+          $this->batchStorage->logBatchEvent($batchId, 'batch_revert_selected', sprintf('User [%d] reverted quiz results for attendees.', (int) \Drupal::currentUser()->id()), [
+            'attendee_ids' => $ids,
+            'deleted' => (int) ($summary['deleted'] ?? 0),
+            'reset' => (int) ($summary['reset'] ?? 0),
+          ]);
         }
         catch (\Throwable $e) {
           $this->messenger()->addError($this->t('Failed to remove quiz results: @message', ['@message' => $e->getMessage()]));
@@ -377,6 +517,12 @@ class BatchReviewForm extends FormBase {
           if ($summary['skipped'] > 0) {
             $this->messenger()->addWarning($this->t('Skipped @count attendees (missing user or status blocked).', ['@count' => $summary['skipped']]));
           }
+          $this->batchStorage->logBatchEvent($batchId, 'batch_import_selected', sprintf('User [%d] imported selected attendees.', (int) \Drupal::currentUser()->id()), [
+            'attendee_ids' => $ids,
+            'created_ids' => $summary['created_ids'] ?? [],
+            'updated_ids' => $summary['updated_ids'] ?? [],
+            'skipped' => (int) ($summary['skipped'] ?? 0),
+          ]);
         }
         catch (\Throwable $e) {
           $this->messenger()->addError($this->t('Failed to import selected attendees: @message', ['@message' => $e->getMessage()]));
@@ -416,14 +562,77 @@ class BatchReviewForm extends FormBase {
   protected function getBulkActionOptions(): array {
     $options = [
       'auto_create_users' => $this->t('Auto create users (for unassigned attendees)'),
-      'remove_quiz_results' => $this->t('Remove quiz results & reset status'),
+      'remove_quiz_results' => $this->t('Revert quiz result import'),
       'import_selected_results' => $this->t('Update or import selected as quiz results'),
     ];
-    if (!self::DISPLAY_APPROVAL_IMPORT) {
+    if (!self::DISPLAY_APPROVAL_IMPORT || !$this->canApproveBatch()) {
       // Hide import/delete/update from bulk actions.
       unset($options['remove_quiz_results'], $options['import_selected_results']);
     }
     return $options;
+  }
+
+  protected function canApproveBatch(): bool {
+    $roles = $this->currentUser()->getRoles();
+    return in_array('administrator', $roles, TRUE) || in_array('staff', $roles, TRUE);
+  }
+
+  protected function canAddAttendees(): bool {
+    if ($this->canApproveBatch()) {
+      return TRUE;
+    }
+    if (!$this->batchNode || !$this->batchNode->hasField('field_batch_source')) {
+      return FALSE;
+    }
+    $source = strtolower((string) $this->batchNode->get('field_batch_source')->value);
+    if ($source !== 'manual') {
+      return FALSE;
+    }
+    $webinarId = (string) ($this->batchNode->get('field_webinar_id')->value ?? '');
+    if ($webinarId === '') {
+      return FALSE;
+    }
+    return static::hasQuizResultForWebinar($this->currentUser()->id(), $webinarId);
+  }
+
+  protected static function hasQuizResultForWebinar(int $uid, string $webinarId): bool {
+    if ($webinarId === '') {
+      return FALSE;
+    }
+    $bundleInfo = \Drupal::service('entity_type.bundle.info')->getBundleInfo('quiz_result');
+    $fieldManager = \Drupal::service('entity_field.manager');
+    $bundlesByField = [
+      'field_webinar_key' => [],
+      'field_webinar_id' => [],
+    ];
+    foreach (array_keys($bundleInfo) as $bundle) {
+      $defs = $fieldManager->getFieldDefinitions('quiz_result', $bundle);
+      if (isset($defs['field_webinar_key'])) {
+        $bundlesByField['field_webinar_key'][] = $bundle;
+      }
+      if (isset($defs['field_webinar_id'])) {
+        $bundlesByField['field_webinar_id'][] = $bundle;
+      }
+    }
+    $bundleKey = \Drupal::entityTypeManager()->getDefinition('quiz_result')->getKey('bundle');
+    foreach (['field_webinar_key', 'field_webinar_id'] as $fieldName) {
+      $bundles = $bundlesByField[$fieldName];
+      if (empty($bundles)) {
+        continue;
+      }
+      $query = \Drupal::entityQuery('quiz_result')
+        ->accessCheck(FALSE)
+        ->condition('uid', $uid)
+        ->condition($fieldName, $webinarId)
+        ->range(0, 1);
+      if ($bundleKey) {
+        $query->condition($bundleKey, $bundles, 'IN');
+      }
+      if ($query->execute()) {
+        return TRUE;
+      }
+    }
+    return FALSE;
   }
 
   /**
@@ -438,7 +647,7 @@ class BatchReviewForm extends FormBase {
       if (!empty($attendee['user_uid'])) {
         $user = $accountStorage->load($attendee['user_uid']);
         if ($user) {
-          $userCell = $user->getEmail();
+          $userCell = (string) $user->id();
         }
       }
 
@@ -477,45 +686,59 @@ class BatchReviewForm extends FormBase {
         '#value' => $statusText,
         '#attributes' => ['class' => $statusClass],
       ];
+      $links = [
+        'edit' => [
+          'title' => $this->t('Edit attendee'),
+          'url' => Url::fromRoute('go_to_webinar.batch_attendee_edit', ['batch' => (int) $this->batchNode->id(), 'attendee' => $attendee['id']]),
+          'attributes' => [
+            'class' => ['use-ajax'],
+            'data-dialog-type' => 'modal',
+            'data-dialog-options' => Json::encode(['width' => 700]),
+          ],
+        ],
+      ];
+      if ($this->canApproveBatch()) {
+        $links['assign'] = [
+          'title' => $this->t('Assign user'),
+          'url' => $assignUrl,
+          'attributes' => $assignUrl->getOptions()['attributes'] ?? [],
+        ];
+        $links['create'] = [
+          'title' => $this->t('Create user'),
+          'url' => $createUrl,
+          'attributes' => $createUrl->getOptions()['attributes'] ?? [],
+        ];
+      }
+      if (empty($attendee['quiz_result_id'])) {
+        $links['delete'] = [
+          'title' => $this->t('Delete attendee'),
+          'url' => Url::fromRoute('go_to_webinar.batch_attendee_delete', ['batch' => (int) $this->batchNode->id(), 'attendee' => $attendee['id']]),
+          'attributes' => [
+            'class' => ['use-ajax'],
+            'data-dialog-type' => 'modal',
+            'data-dialog-options' => Json::encode(['width' => 700]),
+          ],
+        ];
+      }
       $actionsRender = [
         '#type' => 'container',
         '#attributes' => ['class' => ['go-to-webinar-row-actions']],
         'operations' => [
           '#type' => 'operations',
-          '#links' => [
-            'edit' => [
-              'title' => $this->t('Edit attendee'),
-              'url' => Url::fromRoute('go_to_webinar.batch_attendee_edit', ['batch' => (int) $this->batchNode->id(), 'attendee' => $attendee['id']]),
-              'attributes' => [
-                'class' => ['use-ajax'],
-                'data-dialog-type' => 'modal',
-                'data-dialog-options' => Json::encode(['width' => 700]),
-              ],
-            ],
-            'assign' => [
-              'title' => $this->t('Assign user'),
-              'url' => $assignUrl,
-              'attributes' => $assignUrl->getOptions()['attributes'] ?? [],
-            ],
-            'create' => [
-              'title' => $this->t('Create user'),
-              'url' => $createUrl,
-              'attributes' => $createUrl->getOptions()['attributes'] ?? [],
-            ],
-          ],
+          '#links' => $links,
         ],
       ];
 
       $statusMarkup = Markup::create($this->renderer->render($statusRender));
-      $userMarkup = $this->buildUserLink($attendee['user_uid']) ?: $userCell;
+      $userMarkup = $userCell;
       $actionsMarkup = Markup::create($this->renderer->render($actionsRender));
 
       $row = [
         'status' => $statusMarkup,
-        'nid' => $attendee['id'],
+        // 'nid' => $attendee['id'],
         'attendee' => trim($attendee['first_name'] . ' ' . $attendee['last_name']),
         'email' => $attendee['email'],
-        'rating' => !empty($attendee['interest_rating']) ? $attendee['interest_rating'] : $this->t('n/a'),
+        // 'rating' => !empty($attendee['interest_rating']) ? $attendee['interest_rating'] : $this->t('n/a'),
         'attended' => !empty($attendee['minutes_in_session']) ? '✓' : '',
         'minutes' => $attendee['minutes_in_session'],
         'updated' => $attendee['updated'],
@@ -525,8 +748,8 @@ class BatchReviewForm extends FormBase {
       $row['#attributes']['class'] = array_merge(['go-to-webinar-row'], $rowClasses);
       $options[$attendee['id']] = $row;
 
-      // Optional debug row directly beneath each attendee.
-      if (self::DEBUG_ATTENDEE_ROWS) {
+      // Optional debug row directly beneath each attendee (staff/admin only).
+      if (self::DEBUG_ATTENDEE_ROWS && $this->canApproveBatch()) {
         $options['debug_' . $attendee['id']] = $this->buildDebugRow($attendee);
       }
     }
@@ -550,11 +773,11 @@ class BatchReviewForm extends FormBase {
     return Url::fromRoute($route, ['batch' => $batchId, 'attendee' => $attendeeId]);
   }
 
-  protected function buildSortHeader(string $key, $label, string $currentSort, string $direction, string $identifier): array {
+  protected function buildSortHeader(string $key, $label, string $currentSort, string $direction, int $batchId): array {
     $isActive = ($currentSort === $key);
     $nextDirection = ($isActive && $direction === 'asc') ? 'desc' : 'asc';
     $query = ['sort' => $key, 'direction' => $nextDirection];
-    $url = Url::fromRoute('go_to_webinar.manage_attendance_batch', ['webinar_id' => $identifier], ['query' => $query]);
+    $url = Url::fromRoute('go_to_webinar.manage_attendance_batch', ['batch' => $batchId], ['query' => $query]);
     $text = $label;
     if ($isActive) {
       $text = $this->t('@label @arrow', [
@@ -629,6 +852,27 @@ class BatchReviewForm extends FormBase {
     return $direction === 'desc' ? -$result : $result;
   }
 
+  protected function compareDefaultAttendees(array $a, array $b): int {
+    $unassignedA = empty($a['user_uid']) ? 0 : 1;
+    $unassignedB = empty($b['user_uid']) ? 0 : 1;
+    if ($unassignedA !== $unassignedB) {
+      return $unassignedA <=> $unassignedB;
+    }
+
+    $creditedA = (!empty($a['quiz_result_id']) || strtolower($a['status'] ?? '') === 'imported') ? 0 : 1;
+    $creditedB = (!empty($b['quiz_result_id']) || strtolower($b['status'] ?? '') === 'imported') ? 0 : 1;
+    if ($creditedA !== $creditedB) {
+      return $creditedA <=> $creditedB;
+    }
+
+    $minutesCompare = ((int) ($b['minutes_in_session'] ?? 0)) <=> ((int) ($a['minutes_in_session'] ?? 0));
+    if ($minutesCompare !== 0) {
+      return $minutesCompare;
+    }
+
+    return strcasecmp((string) $this->sortValue($a, 'attendee'), (string) $this->sortValue($b, 'attendee'));
+  }
+
   protected function normalizeAttendee(array $record): array {
     $changed = (int) ($record['changed'] ?? 0);
     $formatted = $changed ? \Drupal::service('date.formatter')->format($changed, 'custom', 'n/j/Y g:i a') : '';
@@ -649,6 +893,7 @@ class BatchReviewForm extends FormBase {
       'interest_rating' => $record['interest_rating'] ?? '',
       'status' => $record['status'] ?? 'pending',
       'user_uid' => $record['user_uid'] ?? NULL,
+      'quiz_result_id' => $record['quiz_result_id'] ?? NULL,
       'role' => $record['role'] ?? '',
     ];
   }
@@ -668,7 +913,7 @@ class BatchReviewForm extends FormBase {
       $presentation = $this->batchNode->get('field_webinar_presentation')->entity;
     }
     if (!$presentation) {
-      $key = $this->batchNode->get('field_webinar_key')->value ?? '';
+      $key = $this->batchNode->get('field_webinar_id')->value ?? '';
       if (!empty($key)) {
         $presentation = \Drupal::service('go_to_webinar.batch_storage')->loadPresentationByWebinarId($key);
       }
@@ -715,36 +960,42 @@ class BatchReviewForm extends FormBase {
     $raw = trim((string) ($attendee['raw_join_leave'] ?? ''));
     $line2Html = '<strong>' . $this->t('Join/Leave:') . '</strong> ' . Html::escape((string) ($raw !== '' ? $raw : $this->t('n/a')));
 
-    // Line 3: Computed summary (concise). Determine clamping by comparing the
-    // original earliest join (unclamped) to the event start.
-    $calculator = \Drupal::service('go_to_webinar.attendance_calculator');
-    $unclamped = $calculator->calculate($raw, NULL);
-    $originalStart = $unclamped['time_start'] ?? NULL;
-    $originalEnd = $unclamped['time_end'] ?? NULL;
+    if ($raw === '') {
+      $line3Html = '<strong>' . $this->t('Computed minutes:') . '</strong> '
+        . Html::escape((string) ($attendee['minutes_in_session'] ?? 0));
+    }
+    else {
+      // Line 3: Computed summary (concise). Determine clamping by comparing the
+      // original earliest join (unclamped) to the event start.
+      $calculator = \Drupal::service('go_to_webinar.attendance_calculator');
+      $unclamped = $calculator->calculate($raw, NULL);
+      $originalStart = $unclamped['time_start'] ?? NULL;
+      $originalEnd = $unclamped['time_end'] ?? NULL;
 
-    // Prefer stored end/start if present; otherwise fall back to parsed.
-    $attStart = !empty($attendee['time_start']) ? (int) $attendee['time_start'] : ($originalStart ?: NULL);
-    $attEnd = !empty($attendee['time_end']) ? (int) $attendee['time_end'] : ($originalEnd ?: NULL);
-    $attStartFmt = $attStart ? $dateFormatter->format($attStart, 'custom', 'M j, Y g:i A T') : $this->t('n/a');
-    $attEndFmt = $attEnd ? $dateFormatter->format($attEnd, 'custom', 'M j, Y g:i A T') : $this->t('n/a');
-    // Used start is the clamped max(originalStart, eventStart).
-    $usedStart = $originalStart;
-    if ($originalStart !== NULL && $startTimestamp !== NULL && $originalStart < $startTimestamp) {
-      $usedStart = $startTimestamp;
+      // Prefer stored end/start if present; otherwise fall back to parsed.
+      $attStart = !empty($attendee['time_start']) ? (int) $attendee['time_start'] : ($originalStart ?: NULL);
+      $attEnd = !empty($attendee['time_end']) ? (int) $attendee['time_end'] : ($originalEnd ?: NULL);
+      $attStartFmt = $attStart ? $dateFormatter->format($attStart, 'custom', 'M j, Y g:i A T') : $this->t('n/a');
+      $attEndFmt = $attEnd ? $dateFormatter->format($attEnd, 'custom', 'M j, Y g:i A T') : $this->t('n/a');
+      // Used start is the clamped max(originalStart, eventStart).
+      $usedStart = $originalStart;
+      if ($originalStart !== NULL && $startTimestamp !== NULL && $originalStart < $startTimestamp) {
+        $usedStart = $startTimestamp;
+      }
+      $usedStartFmt = $usedStart ? $dateFormatter->format($usedStart, 'custom', 'M j, Y g:i A T') : $this->t('n/a');
+      $minutes = 0;
+      if ($usedStart !== NULL && $attEnd !== NULL && $attEnd > $usedStart) {
+        $minutes = (int) round(($attEnd - $usedStart) / 60);
+      }
+      $clamped = ($originalStart !== NULL && $startTimestamp !== NULL && $originalStart < $startTimestamp) ? $this->t('yes') : $this->t('no');
+      $line3Html = '<strong>' . $this->t('Computed minutes:') . '</strong> '
+        . Html::escape((string) $minutes)
+        . ' ('
+        . $this->t('used start') . ': ' . Html::escape((string) $usedStartFmt) . '; '
+        . $this->t('end') . ': ' . Html::escape((string) $attEndFmt) . '; '
+        . $this->t('clamped to event start') . ': ' . Html::escape((string) $clamped)
+        . ')';
     }
-    $usedStartFmt = $usedStart ? $dateFormatter->format($usedStart, 'custom', 'M j, Y g:i A T') : $this->t('n/a');
-    $minutes = 0;
-    if ($usedStart !== NULL && $attEnd !== NULL && $attEnd > $usedStart) {
-      $minutes = (int) round(($attEnd - $usedStart) / 60);
-    }
-    $clamped = ($originalStart !== NULL && $startTimestamp !== NULL && $originalStart < $startTimestamp) ? $this->t('yes') : $this->t('no');
-    $line3Html = '<strong>' . $this->t('Computed minutes:') . '</strong> '
-      . Html::escape((string) $minutes)
-      . ' ('
-      . $this->t('used start') . ': ' . Html::escape((string) $usedStartFmt) . '; '
-      . $this->t('end') . ': ' . Html::escape((string) $attEndFmt) . '; '
-      . $this->t('clamped to event start') . ': ' . Html::escape((string) $clamped)
-      . ')';
 
     $markup = Markup::create('<div class="go-to-webinar-debug">'
       . '<div>• ' . $line1Html . '</div>'
@@ -759,53 +1010,24 @@ class BatchReviewForm extends FormBase {
     return [
       'status' => [
         'data' => $markup,
-        'colspan' => $this->dataColumnCount,
+        'colspan' => $this->dataColumnCount + 1,
       ],
       '#attributes' => ['class' => ['go-to-webinar-row', 'go-to-webinar-row-debug']],
     ];
   }
 
-  protected function loadBatchByIdentifier(string $identifier): ?NodeInterface {
-    if ($identifier === NULL || $identifier === '') {
+  protected function loadBatchById(?int $batchId): ?NodeInterface {
+    if (!$batchId) {
       return NULL;
     }
-    $storage = $this->entityTypeManager->getStorage('node');
-    $query = $storage->getQuery()
-      ->condition('type', WebinarBatchStorage::BUNDLE)
-      ->condition('field_webinar_key', $identifier)
-      ->accessCheck(TRUE)
-      ->range(0, 1);
-    $nids = $query->execute();
-    if (!empty($nids)) {
-      $nid = reset($nids);
-      return $storage->load($nid);
-    }
-    if (is_numeric($identifier)) {
-      return $this->batchStorage->loadBatch((int) $identifier);
-    }
-    return NULL;
+    return $this->batchStorage->loadBatch((int) $batchId);
   }
 
-  protected static function loadBatchByIdentifierStatic(string $identifier): ?NodeInterface {
-    if ($identifier === NULL || $identifier === '') {
+  protected static function loadBatchByIdStatic(?int $batchId): ?NodeInterface {
+    if (!$batchId) {
       return NULL;
     }
-    $entityTypeManager = \Drupal::entityTypeManager();
-    $storage = $entityTypeManager->getStorage('node');
-    $query = $storage->getQuery()
-      ->condition('type', WebinarBatchStorage::BUNDLE)
-      ->condition('field_webinar_key', $identifier)
-      ->accessCheck(TRUE)
-      ->range(0, 1);
-    $nids = $query->execute();
-    if (!empty($nids)) {
-      $nid = reset($nids);
-      return $storage->load($nid);
-    }
-    if (is_numeric($identifier)) {
-      return \Drupal::service('go_to_webinar.batch_storage')->loadBatch((int) $identifier);
-    }
-    return NULL;
+    return \Drupal::service('go_to_webinar.batch_storage')->loadBatch((int) $batchId);
   }
 
 }

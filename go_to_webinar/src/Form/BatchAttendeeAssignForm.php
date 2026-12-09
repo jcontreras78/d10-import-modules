@@ -78,6 +78,7 @@ class BatchAttendeeAssignForm extends FormBase {
       '#type' => 'entity_autocomplete',
       '#title' => $this->t('Select user'),
       '#target_type' => 'user',
+      '#selection_handler' => 'go_to_webinar',
       '#default_value' => $defaultUser,
       '#required' => TRUE,
     ];
@@ -101,17 +102,17 @@ class BatchAttendeeAssignForm extends FormBase {
     }
 
     $this->batchStorage->assignAttendeeUser($this->attendeeId, $uid);
+    if ($this->batchNode) {
+      $this->batchStorage->logBatchEvent((int) $this->batchNode->id(), 'attendee_assigned_user', sprintf('User [%d] assigned attendee %d to user %d.', (int) \Drupal::currentUser()->id(), (int) $this->attendeeId, $uid), [
+        'attendee_id' => (int) $this->attendeeId,
+        'assigned_uid' => $uid,
+      ]);
+    }
     $this->messenger()->addStatus($this->t('User assignment updated.'));
-    $form_state->setRedirect('go_to_webinar.manage_attendance_batch', ['webinar_id' => $this->getBatchIdentifier()]);
+    $form_state->setRedirect('go_to_webinar.manage_attendance_batch', ['batch' => $this->getBatchIdentifier()]);
   }
 
   protected function getBatchIdentifier(): string {
-    if ($this->batchNode && $this->batchNode->hasField('field_webinar_key')) {
-      $value = $this->batchNode->get('field_webinar_key')->value;
-      if (!empty($value)) {
-        return (string) $value;
-      }
-    }
     return (string) ($this->batchNode ? $this->batchNode->id() : $this->batchId);
   }
 

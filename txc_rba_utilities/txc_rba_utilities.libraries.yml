@@ -1,0 +1,6 @@
+gotowebinar_settings:
+  css:
+    theme:
+      css/gotowebinar_settings.css: {}
+  js:
+    js/gotowebinar_settings.js: {}

@@ -1,0 +1,11 @@
+name: 'TXC Webinar Reports'
+description: 'Provides custom webinar CSV reports.'
+type: module
+package: Custom
+core_version_requirement: ^10 || ^11
+dependencies:
+  - drupal:node
+  - drupal:user
+  - profile:profile
+  - quiz:quiz
+  - webform:webform

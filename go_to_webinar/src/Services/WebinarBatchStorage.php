@@ -4,6 +4,7 @@ namespace Drupal\go_to_webinar\Services;
 
 use Drupal\Core\Database\Connection;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
+use Drupal\Core\Entity\ContentEntityInterface;
 use Drupal\Core\Logger\LoggerChannelInterface;
 use Drupal\Core\Password\PasswordGeneratorInterface;
 use Drupal\Core\StringTranslation\StringTranslationTrait;
@@ -54,22 +55,33 @@ class WebinarBatchStorage {
     /** @var \Drupal\node\NodeStorageInterface $storage */
     $storage = $this->entityTypeManager->getStorage('node');
     // Prefer the webinar title (column B1) from the CSV for the node title.
-    // Fall back to the webinar key, then a generic placeholder.
+    // Fall back to the webinar ID/key, then a generic placeholder.
     $webinarKey = trim((string) ($metadata['webinar_key'] ?? ''));
+    $webinarKey = $this->normalizeWebinarKeyValue($webinarKey);
+    $webinarId = trim((string) ($metadata['webinar_id'] ?? ''));
+    $webinarId = $this->normalizeWebinarKeyValue($webinarId);
+    $webinarIdentifier = $webinarId !== '' ? $webinarId : $webinarKey;
+    $source = $metadata['batch_source'] ?? 'manual';
+    if ($source === 'imported_csv' && $webinarIdentifier !== '' && $this->batchExistsForWebinarKey($webinarIdentifier, $source)) {
+      throw new \RuntimeException(sprintf('A batch for webinar ID %s already exists.', $webinarIdentifier));
+    }
     $webinarTitle = trim((string) ($metadata['webinar_title'] ?? ''));
-    $initialTitle = $webinarTitle !== '' ? $webinarTitle : ($webinarKey !== '' ? $webinarKey : 'Pending batch');
+    $initialTitle = $webinarTitle !== '' ? $webinarTitle : ($webinarIdentifier !== '' ? $webinarIdentifier : 'Pending batch');
     $node = $storage->create([
       'type' => self::BUNDLE,
       'title' => $initialTitle,
       'status' => 0,
     ]);
     $node->set('field_webinar_key', $webinarKey);
+    if ($node->hasField('field_webinar_id')) {
+      $node->set('field_webinar_id', $webinarId);
+    }
     $node->set('field_webinar_title', $metadata['webinar_title'] ?? '');
     // $node->set('field_sponsor', $metadata['sponsor'] ?? '');
     $node->set('field_sponsor_provider', $metadata['sponsor'] ?? '');
     $node->set('field_presenter', $metadata['presenter'] ?? '');
     $node->set('field_display_date', $metadata['display_date'] ?? '');
-    $presentation = $this->loadPresentationByWebinarId($webinarKey);
+    $presentation = $this->loadPresentationByWebinarId($webinarIdentifier);
     $actualStart = $presentation ? $this->extractPresentationStart($presentation) : NULL;
     if (!$actualStart && !empty($metadata['actual_start'])) {
       $actualStart = (int) $metadata['actual_start'];
@@ -87,6 +99,12 @@ class WebinarBatchStorage {
     if (isset($metadata['duration_minutes'])) {
       $node->set('field_duration_minutes', (int) $metadata['duration_minutes']);
     }
+    elseif ($presentation) {
+      $durationMinutes = $this->extractPresentationDurationMinutes($presentation);
+      if ($durationMinutes !== NULL) {
+        $node->set('field_duration_minutes', $durationMinutes);
+      }
+    }
     if (isset($metadata['registered_total'])) {
       $node->set('field_registered_total', (int) $metadata['registered_total']);
     }
@@ -94,6 +112,7 @@ class WebinarBatchStorage {
       $node->set('field_attended_total', (int) $metadata['attended_total']);
     }
     $node->set('field_batch_status', 'pending');
+    $node->set('field_batch_source', $source);
     $node->set('field_entry_type', 1);
     $bodyValue = $this->buildBatchBody($metadata, $presentation);
     if ($bodyValue !== '') {
@@ -106,9 +125,14 @@ class WebinarBatchStorage {
 
     // Keep an internal batch label for identifiers and routes, but do not
     // overwrite the node title so it remains the human-friendly webinar title.
-    $label = $webinarKey !== '' ? $webinarKey : sprintf('Batch-%05d', $node->id());
+    $label = $webinarIdentifier !== '' ? $webinarIdentifier : sprintf('Batch-%05d', $node->id());
     $node->set('field_batch_label', $label);
     $node->save();
+    $this->logBatchEvent((int) $node->id(), 'batch_created', sprintf('User [%d] created batch.', (int) \Drupal::currentUser()->id()), [
+      'source' => $source,
+      'webinar_key' => $webinarKey,
+      'webinar_id' => $webinarId,
+    ]);
     return $node;
   }
 
@@ -227,6 +251,38 @@ class WebinarBatchStorage {
     return empty($parts) ? '' : implode('<br />', $parts);
   }
 
+  /**
+   * Normalize stored webinar key/id values to avoid oversized labels.
+   */
+  protected function normalizeWebinarKeyValue(string $value): string {
+    $value = trim($value);
+    if ($value === '') {
+      return '';
+    }
+    if (strpos($value, '|') !== FALSE) {
+      $parts = array_map('trim', explode('|', $value));
+      if (isset($parts[1]) && $parts[1] !== '') {
+        $value = $parts[1];
+      }
+      else {
+        $value = $parts[0] ?? $value;
+      }
+    }
+    if (preg_match('/\bNID\s*:\s*(\d+)/i', $value, $matches)) {
+      $value = $matches[1];
+    }
+    if (strlen($value) > 128) {
+      $digits = preg_replace('/\D+/', '', $value);
+      if ($digits !== '') {
+        $value = $digits;
+      }
+    }
+    if (strlen($value) > 128) {
+      $value = substr($value, 0, 128);
+    }
+    return $value;
+  }
+
   public function loadPresentationByWebinarId(string $webinarId): ?NodeInterface {
     if ($webinarId === '') {
       return NULL;
@@ -301,6 +357,37 @@ class WebinarBatchStorage {
     }
     if ($presentation->hasField('field_actual_start') && !$presentation->get('field_actual_start')->isEmpty()) {
       return (int) $presentation->get('field_actual_start')->value;
+    }
+    return NULL;
+  }
+
+  protected function extractPresentationDurationMinutes(NodeInterface $presentation): ?int {
+    if ($presentation->hasField('field_duration_minutes') && !$presentation->get('field_duration_minutes')->isEmpty()) {
+      $value = (int) $presentation->get('field_duration_minutes')->value;
+      return $value > 0 ? $value : NULL;
+    }
+    if ($presentation->hasField('field_duration') && !$presentation->get('field_duration')->isEmpty()) {
+      $value = (int) $presentation->get('field_duration')->value;
+      return $value > 0 ? $value : NULL;
+    }
+    if ($presentation->hasField('field_required_time_in_session') && !$presentation->get('field_required_time_in_session')->isEmpty()) {
+      $value = (int) $presentation->get('field_required_time_in_session')->value;
+      return $value > 0 ? $value : NULL;
+    }
+    if ($presentation->hasField('field_event_date') && !$presentation->get('field_event_date')->isEmpty()) {
+      $item = $presentation->get('field_event_date')->first();
+      if ($item) {
+        $v = $item->getValue();
+        $start = $v['value'] ?? $v['start_value'] ?? $v['date'] ?? NULL;
+        $end = $v['value2'] ?? $v['end_value'] ?? NULL;
+        if ($start && $end) {
+          $startTs = is_numeric($start) ? (int) $start : strtotime($start);
+          $endTs = is_numeric($end) ? (int) $end : strtotime($end);
+          if ($startTs && $endTs && $endTs > $startTs) {
+            return (int) round(($endTs - $startTs) / 60);
+          }
+        }
+      }
     }
     return NULL;
   }
@@ -388,17 +475,86 @@ class WebinarBatchStorage {
   /**
    * Check by webinar key.
    */
-  public function batchExistsForWebinarKey(string $webinarKey): bool {
+  public function batchExistsForWebinarKey(string $webinarKey, ?string $source = NULL): bool {
+    $webinarKey = $this->normalizeWebinarKeyValue($webinarKey);
     if ($webinarKey === '') {
       return FALSE;
     }
-    $count = $this->entityTypeManager->getStorage('node')->getQuery()
+    $query = $this->entityTypeManager->getStorage('node')->getQuery()
       ->condition('type', self::BUNDLE)
+      ->accessCheck(TRUE);
+    $query->condition($query->orConditionGroup()
+      ->condition('field_webinar_id', $webinarKey)
       ->condition('field_webinar_key', $webinarKey)
-      ->accessCheck(TRUE)
-      ->count()
-      ->execute();
+    );
+    if ($source !== NULL) {
+      $query->condition('field_batch_source', $source);
+    }
+    $count = $query->count()->execute();
     return (bool) $count;
+  }
+
+  /**
+   * Check whether all attendees in a batch are assigned to users.
+   */
+  public function allAttendeesAssigned(int $batchId): bool {
+    $this->ensureAttendeeTable();
+    $countAll = (int) $this->database->select(self::ATTENDEE_TABLE, 'a')
+      ->condition('batch_id', $batchId)
+      ->countQuery()
+      ->execute()
+      ->fetchField();
+    if ($countAll === 0) {
+      return FALSE;
+    }
+    $countMissing = (int) $this->database->select(self::ATTENDEE_TABLE, 'a')
+      ->condition('batch_id', $batchId)
+      ->condition('user_uid', NULL, 'IS NULL')
+      ->countQuery()
+      ->execute()
+      ->fetchField();
+    return $countMissing === 0;
+  }
+
+  /**
+   * Load a batch node by GoTo webinar key.
+   */
+  public function loadBatchByWebinarKey(string $webinarKey): ?NodeInterface {
+    $webinarKey = $this->normalizeWebinarKeyValue($webinarKey);
+    if ($webinarKey === '') {
+      return NULL;
+    }
+    $query = $this->entityTypeManager->getStorage('node')->getQuery()
+      ->condition('type', self::BUNDLE)
+      ->accessCheck(TRUE)
+      ->range(0, 1);
+    $query->condition($query->orConditionGroup()
+      ->condition('field_webinar_id', $webinarKey)
+      ->condition('field_webinar_key', $webinarKey)
+    );
+    $nids = $query->execute();
+    if (empty($nids)) {
+      return NULL;
+    }
+    $nid = (int) reset($nids);
+    return $this->loadBatch($nid);
+  }
+
+  /**
+   * Record a batch activity log entry.
+   */
+  public function logBatchEvent(int $batchId, string $action, string $message, array $context = []): void {
+    if ($batchId <= 0) {
+      return;
+    }
+    $this->database->insert('go_to_webinar_batch_log')->fields([
+      'batch_id' => $batchId,
+      'uid' => (int) \Drupal::currentUser()->id(),
+      'action' => $action,
+      'message' => $message,
+      'context' => $context ? json_encode($context, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) : NULL,
+      'created' => \Drupal::time()->getRequestTime(),
+    ])->execute();
   }
 
   /**
@@ -453,6 +609,44 @@ class WebinarBatchStorage {
   }
 
   /**
+   * Attempt to match a user by RB:<uid> source or fallback email.
+   */
+  protected function matchUserBySourceOrEmail(array $attendee): ?int {
+    $source = trim((string) ($attendee['source'] ?? ''));
+    $uid = $this->extractUidFromSource($source);
+    if ($uid !== NULL) {
+      $account = $this->entityTypeManager->getStorage('user')->load($uid);
+      if ($account) {
+        return (int) $account->id();
+      }
+    }
+
+    $email = strtolower(trim($attendee['email'] ?? ''));
+    if ($email === '') {
+      return NULL;
+    }
+    return $this->matchUserByEmail($email);
+  }
+
+  /**
+   * Extract a Drupal user ID from an RB:<uid> source string.
+   */
+  protected function extractUidFromSource(string $source): ?int {
+    if ($source === '') {
+      return NULL;
+    }
+    if (stripos($source, 'rb:') !== 0) {
+      return NULL;
+    }
+    $raw = trim(substr($source, 3));
+    if ($raw === '' || !ctype_digit($raw)) {
+      return NULL;
+    }
+    $uid = (int) $raw;
+    return $uid > 0 ? $uid : NULL;
+  }
+
+  /**
    * Import ready attendees into quiz results and flag the batch.
    */
   public function importAttendeesToQuizResults(int $batchId): array {
@@ -482,21 +676,30 @@ class WebinarBatchStorage {
     $courseNode = $quizContext['course'];
     $currentUid = \Drupal::currentUser()->id();
     $batchDate = $this->resolveBatchDate($batch);
-    $webinarKey = trim((string) $batch->get('field_webinar_key')->value);
+    $webinarKey = trim((string) $batch->get('field_webinar_id')->value);
 
     $quizResultStorage = $this->entityTypeManager->getStorage('quiz_result');
     foreach ($attendees as $attendee) {
       $status = strtolower($attendee['status'] ?? 'pending');
       $uid = (int) ($attendee['user_uid'] ?? 0);
       if ($status === 'skipped') {
-        $skipped++;
-        continue;
+        // Allow retry on subsequent imports.
+        $this->updateAttendeeRow($attendee['id'], ['status' => 'ready']);
+        $status = 'ready';
       }
       if (!$uid) {
         $uid = $this->ensureUserForAttendee($attendee);
         if (!$uid) {
           $mail = $attendee['email'] ?? 'unknown';
-          $errors[] = sprintf('Unable to assign or create user for attendee %d (%s).', $attendee['id'], $mail);
+          $message = sprintf('Unable to assign or create user for attendee %d (%s).', $attendee['id'], $mail);
+          $errors[] = $message;
+          $this->updateAttendeeRow($attendee['id'], [
+            'status' => 'skipped',
+          ]);
+          $this->logBatchEvent($batchId, 'attendee_skipped', $message, [
+            'attendee_id' => (int) $attendee['id'],
+            'email' => $mail,
+          ]);
         }
       }
       if (!$uid) {
@@ -505,33 +708,55 @@ class WebinarBatchStorage {
       }
       $user = $this->entityTypeManager->getStorage('user')->load($uid);
       if (!$user instanceof UserInterface) {
-        $errors[] = sprintf('Attendee %d references missing user %d.', $attendee['id'], $uid);
+        $message = sprintf('Attendee %d references missing user %d.', $attendee['id'], $uid);
+        $errors[] = $message;
+        $this->updateAttendeeRow($attendee['id'], [
+          'status' => 'skipped',
+        ]);
+        $this->logBatchEvent($batchId, 'attendee_skipped', $message, [
+          'attendee_id' => (int) $attendee['id'],
+          'user_uid' => $uid,
+        ]);
         $skipped++;
         continue;
       }
       $score = (int) ($attendee['score'] ?? $attendee['minutes'] ?? 0);
-      $context = [
-        'score' => $score,
-        'time_start' => $attendee['time_start'] ?? NULL,
-        'time_end' => $attendee['time_end'] ?? NULL,
-        'registration_time' => $attendee['registration_time'] ?? NULL,
-        'batch_date' => $batchDate,
-        'webinar_key' => $webinarKey,
-        'uploaded_by' => $currentUid,
-        'attended' => (int) ($attendee['attended'] ?? 0),
-      ];
+      $context = $this->buildQuizResultContext($attendee, $batchDate, $currentUid, $webinarKey, $score);
+      $context['user_id'] = $uid;
+      $existingResult = NULL;
       $existingResultId = (int) ($attendee['quiz_result_id'] ?? 0);
       if ($existingResultId) {
-        if ($existing = $quizResultStorage->load($existingResultId)) {
-          $existing->delete();
+        $existingResult = $quizResultStorage->load($existingResultId);
+      }
+      if (!$existingResult) {
+        $resultIds = $quizResultStorage->getQuery()
+          ->condition('uid', $uid)
+          ->condition('quiz_id', $quizNode->id())
+          ->accessCheck(FALSE)
+          ->range(0, 1)
+          ->execute();
+        if (!empty($resultIds)) {
+          $existingResult = $quizResultStorage->load(reset($resultIds));
         }
+      }
+      if ($existingResult) {
+        $existingResult->delete();
       }
       $result = NULL;
       try {
         $result = $this->resultStorage->createWebinarResult($user, $quizNode, $courseNode, $context);
       }
       catch (\Throwable $e) {
-        $errors[] = sprintf('Quiz result creation failed for attendee %d: %s', $attendee['id'], $e->getMessage());
+        $message = sprintf('Quiz result creation failed for attendee %d: %s', $attendee['id'], $e->getMessage());
+        $errors[] = $message;
+        $this->updateAttendeeRow($attendee['id'], [
+          'status' => 'skipped',
+          'user_uid' => $uid,
+        ]);
+        $this->logBatchEvent($batchId, 'attendee_skipped', $message, [
+          'attendee_id' => (int) $attendee['id'],
+          'user_uid' => $uid,
+        ]);
       }
 
       if ($result) {
@@ -543,6 +768,10 @@ class WebinarBatchStorage {
         $imported++;
       }
       else {
+        $this->updateAttendeeRow($attendee['id'], [
+          'status' => 'skipped',
+          'user_uid' => $uid,
+        ]);
         $skipped++;
       }
     }
@@ -558,6 +787,9 @@ class WebinarBatchStorage {
         $batch->set('field_approved_by', ['target_id' => $currentUid]);
       }
       $batch->save();
+    }
+    else {
+      $this->refreshBatchStatus($batch);
     }
 
     return ['imported' => $imported, 'skipped' => $skipped];
@@ -582,7 +814,7 @@ class WebinarBatchStorage {
     $courseNode = $quizContext['course'];
     $currentUid = \Drupal::currentUser()->id();
     $batchDate = $this->resolveBatchDate($batch);
-    $webinarKey = trim((string) $batch->get('field_webinar_key')->value);
+    $webinarKey = trim((string) $batch->get('field_webinar_id')->value);
 
     if (in_array(strtolower($attendee['status'] ?? 'pending'), ['skipped', 'error'], TRUE)) {
       $this->updateAttendeeRow($attendee['id'], ['status' => 'ready']);
@@ -612,16 +844,7 @@ class WebinarBatchStorage {
       return ['imported' => 0, 'skipped' => 1];
     }
     $score = (int) ($attendee['score'] ?? $attendee['minutes'] ?? 0);
-    $context = [
-      'score' => $score,
-      'time_start' => $attendee['time_start'] ?? NULL,
-      'time_end' => $attendee['time_end'] ?? NULL,
-      'registration_time' => $attendee['registration_time'] ?? NULL,
-      'batch_date' => $batchDate,
-      'webinar_key' => $webinarKey,
-      'uploaded_by' => $currentUid,
-      'attended' => (int) ($attendee['attended'] ?? 0),
-    ];
+    $context = $this->buildQuizResultContext($attendee, $batchDate, $currentUid, $webinarKey, $score);
     $resultId = NULL;
     try {
       $result = $this->resultStorage->createWebinarResult($user, $quizNode, $courseNode, $context);
@@ -695,7 +918,7 @@ class WebinarBatchStorage {
     $courseNode = $quizContext['course'];
     $currentUid = \Drupal::currentUser()->id();
     $batchDate = $this->resolveBatchDate($batch);
-    $webinarKey = trim((string) $batch->get('field_webinar_key')->value);
+    $webinarKey = trim((string) $batch->get('field_webinar_id')->value);
 
     $this->ensureAttendeeTable();
     $idList = array_unique(array_map('intval', $attendeeIds));
@@ -715,33 +938,44 @@ class WebinarBatchStorage {
     foreach ($attendees as $attendee) {
       $status = strtolower($attendee['status'] ?? 'pending');
       if ($status === 'skipped') {
-        $skipped++;
-        continue;
+        // Allow retry on subsequent imports.
+        $this->updateAttendeeRow($attendee['id'], ['status' => 'ready']);
+        $status = 'ready';
       }
       $uid = (int) ($attendee['user_uid'] ?? 0);
       if (!$uid) {
         $uid = $this->ensureUserForAttendee($attendee);
       }
       if (!$uid) {
+        $mail = $attendee['email'] ?? 'unknown';
+        $message = sprintf('Unable to assign or create user for attendee %d (%s).', $attendee['id'], $mail);
+        $this->updateAttendeeRow($attendee['id'], [
+          'status' => 'skipped',
+        ]);
+        $this->logBatchEvent($batchId, 'attendee_skipped', $message, [
+          'attendee_id' => (int) $attendee['id'],
+          'email' => $mail,
+        ]);
         $skipped++;
         continue;
       }
       $user = $this->entityTypeManager->getStorage('user')->load($uid);
       if (!$user instanceof UserInterface) {
+        $message = sprintf('Attendee %d references missing user %d.', $attendee['id'], $uid);
+        $this->updateAttendeeRow($attendee['id'], [
+          'status' => 'skipped',
+        ]);
+        $this->logBatchEvent($batchId, 'attendee_skipped', $message, [
+          'attendee_id' => (int) $attendee['id'],
+          'user_uid' => $uid,
+        ]);
         $skipped++;
         continue;
       }
       $score = (int) ($attendee['score'] ?? $attendee['minutes'] ?? 0);
-      $context = [
-        'score' => $score,
-        'time_start' => $attendee['time_start'] ?? NULL,
-        'time_end' => $attendee['time_end'] ?? NULL,
-        'registration_time' => $attendee['registration_time'] ?? NULL,
-        'batch_date' => $batchDate,
-        'webinar_key' => $webinarKey,
-        'uploaded_by' => $currentUid,
-        'attended' => (int) ($attendee['attended'] ?? 0),
-      ];
+      $context = $this->buildQuizResultContext($attendee, $batchDate, $currentUid, $webinarKey, $score);
+      // Needed for survey submission mapping.
+      $context['user_id'] = $uid;
       $existingResult = NULL;
       $existingResultId = (int) ($attendee['quiz_result_id'] ?? 0);
       if ($existingResultId) {
@@ -766,6 +1000,17 @@ class WebinarBatchStorage {
         $result = $this->resultStorage->createWebinarResult($user, $quizNode, $courseNode, $context);
       }
       catch (\Throwable $e) {
+        $message = sprintf('Quiz result creation failed for attendee %d: %s', $attendee['id'], $e->getMessage());
+        \Drupal::logger('go_to_webinar')->error($message);
+        $this->updateAttendeeRow($attendee['id'], [
+          'status' => 'skipped',
+          'quiz_result_id' => NULL,
+          'user_uid' => $uid,
+        ]);
+        $this->logBatchEvent($batchId, 'attendee_skipped', $message, [
+          'attendee_id' => (int) $attendee['id'],
+          'user_uid' => $uid,
+        ]);
         $result = NULL;
       }
       if ($result) {
@@ -782,6 +1027,10 @@ class WebinarBatchStorage {
         }
       }
       else {
+        $this->updateAttendeeRow($attendee['id'], [
+          'status' => 'skipped',
+          'user_uid' => $uid,
+        ]);
         $skipped++;
       }
     }
@@ -797,6 +1046,9 @@ class WebinarBatchStorage {
         $batch->set('field_approved_by', $batch->get('field_batch_approver')->getValue());
       }
       $batch->save();
+    }
+    else {
+      $this->refreshBatchStatus($batch);
     }
 
     return [
@@ -814,11 +1066,98 @@ class WebinarBatchStorage {
     return (int) $batch->getCreatedTime();
   }
 
+  protected function buildQuizResultContext(array $attendee, int $batchDate, int $currentUid, string $webinarKey, ?int $score = NULL): array {
+    $score = $score ?? (int) ($attendee['score'] ?? $attendee['minutes'] ?? 0);
+    $presentationId = NULL;
+    if (!empty($attendee['batch_id'])) {
+      $batch = $this->loadBatch((int) $attendee['batch_id']);
+      if ($batch && $batch->hasField('field_webinar_presentation') && !$batch->get('field_webinar_presentation')->isEmpty()) {
+        $presentationId = (int) $batch->get('field_webinar_presentation')->target_id;
+      }
+    }
+    return [
+      'score' => $score,
+      'time_start' => $attendee['time_start'] ?? NULL,
+      'time_end' => $attendee['time_end'] ?? NULL,
+      'registration_time' => $attendee['registration_time'] ?? NULL,
+      'batch_date' => $batchDate,
+      'webinar_key' => $webinarKey,
+      'uploaded_by' => $currentUid,
+      'attended' => (int) ($attendee['attended'] ?? 0),
+      'presentation_id' => $presentationId,
+      'poll_data' => $this->decodeJsonField($attendee['poll_data'] ?? NULL),
+      'poll_questions' => $this->decodeJsonField($attendee['poll_questions'] ?? NULL),
+      'poll_answers' => $this->decodeJsonField($attendee['poll_answers'] ?? NULL),
+      'webinar_questions' => $this->decodeJsonField($attendee['webinar_questions'] ?? NULL),
+      'webinar_answers' => $this->decodeJsonField($attendee['webinar_answers'] ?? NULL),
+      'survey_questions' => $this->decodeJsonField($attendee['survey_questions'] ?? NULL),
+      'survey_answers' => $this->decodeJsonField($attendee['survey_answers'] ?? NULL),
+    ];
+  }
+
+  protected function decodeJsonField(?string $value): array {
+    if (empty($value)) {
+      return [];
+    }
+    $decoded = json_decode($value, TRUE);
+    return is_array($decoded) ? $decoded : [];
+  }
+
   protected function markBatchAsError(NodeInterface $batch, array $errors): void {
     $messages = array_unique(array_filter($errors));
     $batch->set('field_batch_status', 'error');
     $batch->set('field_batch_error', implode("\n", $messages));
     $batch->save();
+  }
+
+  /**
+   * Recalculate batch status based on attendee import state.
+   */
+  protected function refreshBatchStatus(NodeInterface $batch): void {
+    $batchId = (int) $batch->id();
+    $this->ensureAttendeeTable();
+    $total = (int) $this->database->select(self::ATTENDEE_TABLE, 'a')
+      ->condition('batch_id', $batchId)
+      ->countQuery()
+      ->execute()
+      ->fetchField();
+    if ($total === 0) {
+      $batch->set('field_batch_status', 'pending');
+      $batch->save();
+      return;
+    }
+    $imported = (int) $this->database->select(self::ATTENDEE_TABLE, 'a')
+      ->condition('batch_id', $batchId)
+      ->condition('status', 'imported')
+      ->countQuery()
+      ->execute()
+      ->fetchField();
+    if ($imported === 0) {
+      $batch->set('field_batch_status', 'pending');
+    }
+    elseif ($imported < $total) {
+      $batch->set('field_batch_status', 'in_review');
+    }
+    else {
+      $batch->set('field_batch_status', 'imported');
+    }
+    $batch->save();
+  }
+
+  public function recalculateBatchStatus(int $batchId): ?NodeInterface {
+    $batch = $this->loadBatch($batchId);
+    if ($batch) {
+      $this->refreshBatchStatus($batch);
+    }
+    return $batch;
+  }
+
+  public function setBatchError(int $batchId, array $errors): ?NodeInterface {
+    $batch = $this->loadBatch($batchId);
+    if ($batch && !empty($errors)) {
+      $this->markBatchAsError($batch, $errors);
+    }
+    return $batch;
   }
 
   /**
@@ -886,7 +1225,7 @@ class WebinarBatchStorage {
         continue;
       }
       $mail = strtolower(trim($attendee['email'] ?? ''));
-      if ($mail === '' || $this->matchUserByEmail($mail)) {
+      if ($mail === '' || $this->matchUserBySourceOrEmail($attendee)) {
         $skipped++;
         continue;
       }
@@ -927,14 +1266,6 @@ class WebinarBatchStorage {
       return ['deleted' => 0, 'missing' => 0, 'reset' => 0];
     }
 
-    try {
-      $quizContext = $this->resultStorage->resolveWebinarQuizForBatch($batch);
-    }
-    catch (\Throwable $e) {
-      throw new \RuntimeException($e->getMessage());
-    }
-    $quizId = (int) $quizContext['quiz']->id();
-
     $this->ensureAttendeeTable();
     $quizResultStorage = $this->entityTypeManager->getStorage('quiz_result');
     $query = $this->database->select(self::ATTENDEE_TABLE, 'a')
@@ -943,11 +1274,33 @@ class WebinarBatchStorage {
       ->condition('id', $attendeeIds, 'IN');
     $attendees = array_map([$this, 'normalizeAttendeeRow'], $query->execute()->fetchAllAssoc('id', \PDO::FETCH_ASSOC));
 
+    $importedAttendees = array_filter($attendees, static function (array $attendee) {
+      return strtolower($attendee['status'] ?? '') === 'imported';
+    });
+    if (empty($importedAttendees)) {
+      $notImported = count($attendees);
+      $this->refreshBatchStatus($batch);
+      return [
+        'deleted' => 0,
+        'missing' => 0,
+        'reset' => 0,
+        'not_imported' => $notImported,
+      ];
+    }
+
+    try {
+      $quizContext = $this->resultStorage->resolveWebinarQuizForBatch($batch);
+    }
+    catch (\Throwable $e) {
+      throw new \RuntimeException($e->getMessage());
+    }
+    $quizId = (int) $quizContext['quiz']->id();
+
     $deleted = 0;
     $missing = 0;
     $reset = 0;
     $notImported = 0;
-    $webinarKey = trim((string) $batch->get('field_webinar_key')->value);
+    $webinarKey = trim((string) $batch->get('field_webinar_id')->value);
     foreach ($attendees as $attendee) {
       $status = strtolower($attendee['status'] ?? 'pending');
       if ($status !== 'imported') {
@@ -982,6 +1335,7 @@ class WebinarBatchStorage {
         }
       }
       if ($quizResult) {
+        $this->deleteQuizResultParagraphs($quizResult);
         $quizResult->delete();
         $deleted++;
       }
@@ -995,10 +1349,7 @@ class WebinarBatchStorage {
       $reset++;
     }
 
-    if ($reset > 0) {
-      $batch->set('field_batch_status', 'in_review');
-      $batch->save();
-    }
+    $this->refreshBatchStatus($batch);
 
     return [
       'deleted' => $deleted,
@@ -1006,6 +1357,27 @@ class WebinarBatchStorage {
       'reset' => $reset,
       'not_imported' => $notImported,
     ];
+  }
+
+  protected function deleteQuizResultParagraphs(ContentEntityInterface $quizResult): void {
+    $fields = [
+      'field_webinar_poll',
+      'field_user_questions',
+      'field_webinar_survey_result',
+    ];
+    $entitiesByType = [];
+    foreach ($fields as $fieldName) {
+      if (!$quizResult->hasField($fieldName) || $quizResult->get($fieldName)->isEmpty()) {
+        continue;
+      }
+      foreach ($quizResult->get($fieldName)->referencedEntities() as $entity) {
+        $entitiesByType[$entity->getEntityTypeId()][$entity->id()] = $entity;
+      }
+    }
+    foreach ($entitiesByType as $entityType => $entities) {
+      $storage = $this->entityTypeManager->getStorage($entityType);
+      $storage->delete($entities);
+    }
   }
 
   /**
@@ -1016,14 +1388,14 @@ class WebinarBatchStorage {
     if ($uid) {
       return $uid;
     }
-    $email = strtolower(trim($attendee['email'] ?? ''));
-    if ($email === '') {
-      return NULL;
-    }
-    $existing = $this->matchUserByEmail($email);
+    $existing = $this->matchUserBySourceOrEmail($attendee);
     if ($existing) {
       $this->assignAttendeeUser((int) $attendee['id'], $existing);
       return $existing;
+    }
+    $email = strtolower(trim($attendee['email'] ?? ''));
+    if ($email === '') {
+      return NULL;
     }
     try {
       return $this->createUserForAttendee((int) $attendee['id'], [
@@ -1089,6 +1461,7 @@ class WebinarBatchStorage {
           'first_name' => ['type' => 'varchar', 'length' => 255, 'not null' => FALSE],
           'last_name' => ['type' => 'varchar', 'length' => 255, 'not null' => FALSE],
           'email' => ['type' => 'varchar', 'length' => 255, 'not null' => TRUE, 'default' => ''],
+          'source' => ['type' => 'varchar', 'length' => 255, 'not null' => FALSE],
           'minutes' => ['type' => 'int', 'not null' => TRUE, 'default' => 0],
           'score' => ['type' => 'int', 'not null' => TRUE, 'default' => 0],
           'status' => ['type' => 'varchar', 'length' => 32, 'not null' => TRUE, 'default' => 'pending'],
@@ -1138,6 +1511,7 @@ class WebinarBatchStorage {
       'first_name',
       'last_name',
       'email',
+      'source',
       'minutes',
       'score',
       'status',
@@ -1181,6 +1555,7 @@ class WebinarBatchStorage {
     $row['created'] = (int) ($row['created'] ?? 0);
     $row['changed'] = (int) ($row['changed'] ?? 0);
     $row['email'] = strtolower(trim((string) ($row['email'] ?? '')));
+    $row['source'] = trim((string) ($row['source'] ?? ''));
     $row['status'] = strtolower(trim((string) ($row['status'] ?? 'pending')));
     return $row;
   }
@@ -1205,7 +1580,7 @@ class WebinarBatchStorage {
   protected function buildAttendeeValues(array $attendee, int $batchId, int $timestamp): array {
     $email = strtolower(trim($attendee['email'] ?? ''));
     $email = $this->sanitizeText($email, 255);
-    $uid = $this->matchUserByEmail($email);
+    $uid = $this->matchUserBySourceOrEmail($attendee);
     $status = $uid ? 'ready' : 'pending';
     [$webinarQuestions, $webinarAnswers] = $this->normalizeQAEntries($attendee['webinar_questions'] ?? [], $attendee['webinar_answers'] ?? []);
     [$surveyQuestions, $surveyAnswers] = $this->normalizeQAEntries($attendee['survey_questions'] ?? [], $attendee['survey_answers'] ?? []);
@@ -1216,6 +1591,7 @@ class WebinarBatchStorage {
       'first_name' => $this->sanitizeText($attendee['first_name'] ?? '', 255),
       'last_name' => $this->sanitizeText($attendee['last_name'] ?? '', 255),
       'email' => $email,
+      'source' => $this->sanitizeText($attendee['source'] ?? '', 255),
       'minutes' => (int) ($attendee['minutes_in_session'] ?? 0),
       'score' => (int) ($attendee['score'] ?? $attendee['minutes_in_session'] ?? 0),
       'status' => $status,

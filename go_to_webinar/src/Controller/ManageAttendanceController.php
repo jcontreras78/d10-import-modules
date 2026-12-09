@@ -43,14 +43,15 @@ class ManageAttendanceController extends ControllerBase {
     // legacy bundle records in the listing, but per-row rendering checks
     // node->hasField() so we stay safe.
     $fieldDefs = \Drupal::service('entity_field.manager')->getFieldDefinitions('node', $bundle);
-    $hasWebinarKey = isset($fieldDefs['field_webinar_key']);
+    $hasWebinarId = isset($fieldDefs['field_webinar_id']);
     $hasBatchStatus = isset($fieldDefs['field_batch_status']);
     $sortMap = [
       'batch' => 'title',
       'uploaded' => 'created',
+      'batch_id' => 'nid',
     ];
-    if ($hasWebinarKey) {
-      $sortMap['webinar_key'] = 'field_webinar_key.value';
+    if ($hasWebinarId) {
+      $sortMap['webinar_key'] = 'field_webinar_id.value';
     }
     if ($hasBatchStatus) {
       $sortMap['status'] = 'field_batch_status.value';
@@ -64,14 +65,41 @@ class ManageAttendanceController extends ControllerBase {
       ->condition('type', $bundle)
       ->accessCheck(TRUE);
     $query->sort($sortMap[$sort], $direction);
+    $query->pager(100);
     $nids = $query->execute();
 
     $rows = [];
+    $bundleLabels = \Drupal::service('entity_type.bundle.info')->getBundleInfo('node');
     if ($nids) {
       $nodes = $storage->loadMultiple($nids);
       foreach ($nodes as $node) {
         $label = $node->label();
-        $created = $this->dateFormatter->format($node->getCreatedTime(), 'custom', 'M j, Y g:i A');
+        $presentationTitle = $label;
+        $presentationNode = NULL;
+        if ($node->hasField('field_webinar_presentation') && !$node->get('field_webinar_presentation')->isEmpty()) {
+          $presentation = $node->get('field_webinar_presentation')->entity;
+          if ($presentation instanceof NodeInterface) {
+            $presentationNode = $presentation;
+            $presentationTitle = $presentation->label();
+          }
+        }
+        $presentationTitle = $this->formatBatchTitle($presentationTitle);
+        $webinarNodeLink = NULL;
+        if ($presentationNode) {
+          $webinarNodeLink = Link::fromTextAndUrl($presentationTitle, $presentationNode->toUrl())->toString();
+        }
+        $webinarNodeIdLink = NULL;
+        if ($presentationNode) {
+          $webinarNodeIdLink = Link::fromTextAndUrl((string) $presentationNode->id(), $presentationNode->toUrl())->toString();
+        }
+        $webinarNodeId = $presentationNode ? (string) $presentationNode->id() : $this->t('n/a');
+        $webinarNodeType = $this->t('n/a');
+        if ($presentationNode) {
+          $bundle = $presentationNode->bundle();
+          $webinarNodeType = $bundleLabels[$bundle]['label'] ?? $bundle;
+        }
+        $createdDate = $this->dateFormatter->format($node->getCreatedTime(), 'custom', 'M j, Y');
+        $createdTime = $this->dateFormatter->format($node->getCreatedTime(), 'custom', 'g:i A');
         $statusValue = 'pending';
         if ($hasBatchStatus && $node->hasField('field_batch_status') && !$node->get('field_batch_status')->isEmpty()) {
           $statusValue = strtolower((string) $node->get('field_batch_status')->value);
@@ -88,6 +116,7 @@ class ManageAttendanceController extends ControllerBase {
         }
         $statusMap = [
           'pending' => $this->t('Pending'),
+          'queued' => $this->t('Queued'),
           'ready' => $this->t('Ready'),
           'imported' => $this->t('Imported'),
           'error' => $this->t('Error'),
@@ -108,32 +137,47 @@ class ManageAttendanceController extends ControllerBase {
         else {
           $statusCell = $statusDisplay;
         }
-        $webinarKey = '';
-        if ($hasWebinarKey && $node->hasField('field_webinar_key') && !$node->get('field_webinar_key')->isEmpty()) {
-          $webinarKey = (string) $node->get('field_webinar_key')->value;
+        $webinarId = '';
+        if ($hasWebinarId && $node->hasField('field_webinar_id') && !$node->get('field_webinar_id')->isEmpty()) {
+          $webinarId = (string) $node->get('field_webinar_id')->value;
         }
-        $identifier = $webinarKey !== '' ? $webinarKey : (string) $node->id();
-        $operations = [
-          '#type' => 'operations',
-          '#links' => [
-            'view' => [
-              'title' => $this->t('View batch'),
-              'url' => Url::fromRoute('go_to_webinar.manage_attendance_batch', ['webinar_id' => $identifier]),
-            ],
-            'delete' => [
-              'title' => $this->t('Delete batch'),
-              'url' => Url::fromRoute('go_to_webinar.batch_delete_form', ['batch' => (int) $node->id()]),
-            ],
+        $links = [
+          'view' => [
+            'title' => $this->t('View batch'),
+            'url' => Url::fromRoute('go_to_webinar.manage_attendance_batch', ['batch' => (int) $node->id()]),
           ],
         ];
+        if (!in_array($statusValue, ['imported', 'error'], TRUE)) {
+          $links['delete'] = [
+            'title' => $this->t('Delete batch'),
+            'url' => Url::fromRoute('go_to_webinar.batch_delete_form', ['batch' => (int) $node->id()]),
+          ];
+        }
+        $operations = [
+          '#type' => 'operations',
+          '#links' => $links,
+        ];
+        $batchSource = 'imported_csv';
+        if ($node->hasField('field_batch_source') && !$node->get('field_batch_source')->isEmpty()) {
+          $batchSource = (string) $node->get('field_batch_source')->value;
+        }
+        $typeLabel = match ($batchSource) {
+          'imported_csv' => $this->t('GTW csv'),
+          'gtw_api_import' => $this->t('GTA api import'),
+          default => $this->t('manual'),
+        };
         $rows[] = [
           'data' => [
-            $hasWebinarKey && $node->hasField('field_webinar_key') ? ($node->get('field_webinar_key')->value ?? $this->t('n/a')) : $this->t('n/a'),
-            $label,
-            $created,
+            (string) $node->id(),
+            $presentationNode ? ['data' => ['#markup' => $webinarNodeIdLink]] : $webinarNodeId,
+            $webinarNodeType,
+            $webinarId !== '' ? $webinarId : $this->t('n/a'),
+            $presentationNode ? ['data' => ['#markup' => $webinarNodeLink]] : $presentationTitle,
+            ['data' => ['#markup' => $createdDate . '<br>' . $createdTime]],
             $node->hasField('field_registered_total') ? ($node->get('field_registered_total')->value ?? $this->t('n/a')) : $this->t('n/a'),
             $node->hasField('field_attended_total') ? ($node->get('field_attended_total')->value ?? $this->t('n/a')) : $this->t('n/a'),
             $statusCell,
+            $typeLabel,
             ['data' => $operations],
           ],
           'class' => $rowClasses,
@@ -142,26 +186,45 @@ class ManageAttendanceController extends ControllerBase {
     }
 
     $header = [
-      $this->buildSortHeader('webinar_key', $this->t('Webinar ID'), $sort, $direction),
+      $this->buildSortHeader('batch_id', $this->t('Batch ID'), $sort, $direction),
+      $this->t('NID'),
+      $this->t('Node Type'),
+      $this->buildSortHeader('webinar_key', $this->t('GoTo WID'), $sort, $direction),
       $this->buildSortHeader('batch', $this->t('Batch'), $sort, $direction),
       $this->buildSortHeader('uploaded', $this->t('Uploaded'), $sort, $direction),
       $this->t('Registered'),
       $this->t('Attended'),
       $this->buildSortHeader('status', $this->t('Status'), $sort, $direction),
+      $this->t('Type'),
       $this->t('Operations'),
     ];
 
     return [
-      '#type' => 'table',
-      '#header' => $header,
-      '#rows' => $rows,
-      '#attributes' => ['class' => ['go-to-webinar-batch-table']],
-      '#empty' => $this->t('No webinar attendance batches have been imported yet.'),
-      '#attached' => [
-        'library' => [
-          'go_to_webinar/batch_review',
-          'core/drupal.dialog.ajax',
+      'actions' => [
+        '#type' => 'container',
+        '#attributes' => ['class' => ['go-to-webinar-batch-actions']],
+        'select_batch' => [
+          '#type' => 'link',
+          '#title' => $this->t('Add batch manually'),
+          '#url' => Url::fromRoute('go_to_webinar.manage_attendance_select'),
+          '#attributes' => ['class' => ['button']],
         ],
+      ],
+      'table' => [
+        '#type' => 'table',
+        '#header' => $header,
+        '#rows' => $rows,
+        '#attributes' => ['class' => ['go-to-webinar-batch-table']],
+        '#empty' => $this->t('No webinar attendance batches have been imported yet.'),
+        '#attached' => [
+          'library' => [
+            'go_to_webinar/batch_review',
+            'core/drupal.dialog.ajax',
+          ],
+        ],
+      ],
+      'pager' => [
+        '#type' => 'pager',
       ],
     ];
   }
@@ -185,6 +248,30 @@ class ManageAttendanceController extends ControllerBase {
       'data' => Link::fromTextAndUrl($text, $url)->toString(),
       'class' => $isActive ? ['is-active'] : [],
     ];
+  }
+
+  protected function formatBatchTitle(string $title, int $maxTitleLength = 40): string {
+    $title = trim($title);
+    if ($title === '') {
+      return $title;
+    }
+    $title = preg_replace('/^Presentation\s*-\s*/i', '', $title);
+
+    $dateSuffix = '';
+    $parts = array_map('trim', explode(' - ', $title));
+    if (count($parts) > 1) {
+      $dateSuffix = array_pop($parts);
+      $title = trim(implode(' - ', $parts));
+    }
+
+    if (strlen($title) > $maxTitleLength) {
+      $title = rtrim(substr($title, 0, $maxTitleLength - 3)) . '...';
+    }
+
+    if ($dateSuffix !== '') {
+      return $title . ' - ' . $dateSuffix;
+    }
+    return $title;
   }
 
   /**

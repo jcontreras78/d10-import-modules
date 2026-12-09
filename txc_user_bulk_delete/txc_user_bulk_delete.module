@@ -7,14 +7,15 @@ use Drupal\field\Entity\FieldConfig;
  * Implements hook_menu_links_discovered_alter().
  */
 function txc_user_bulk_delete_menu_links_discovered_alter(array &$links) {
-  $links['txc_user_bulk_delete.bulk_delete_form'] = [
-    'title' => 'User Bulk Delete',
-    'description' => 'Delete all users except UID 0 and 1.',
-    'route_name' => 'txc_user_bulk_delete.bulk_delete_form',
-    'parent' => 'system.admin_config_system',
-    'menu_name' => 'admin',
-    'weight' => 100,
-  ];
+  // Disabled for safety while the bulk-delete route is commented out.
+  // $links['txc_user_bulk_delete.bulk_delete_form'] = [
+  //   'title' => 'User Bulk Delete',
+  //   'description' => 'Delete all users except UID 0 and 1.',
+  //   'route_name' => 'txc_user_bulk_delete.bulk_delete_form',
+  //   'parent' => 'system.admin_config_system',
+  //   'menu_name' => 'admin',
+  //   'weight' => 100,
+  // ];
 }
 
 /**
@@ -103,4 +104,3 @@ function txc_user_bulk_delete_drush_command() {
   ];
   return $items;
 }
-

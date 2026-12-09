@@ -1,0 +1,38 @@
+txc_webinar_reports.webinar_client_report:
+  path: '/manufacturers/report/quiz-results/webinar/{webinar_presentation}'
+  defaults:
+    _controller: '\Drupal\txc_webinar_reports\Controller\WebinarClientReportController::download'
+    _title: 'Webinar Client Report'
+  requirements:
+    _custom_access: '\Drupal\txc_webinar_reports\Controller\WebinarClientReportController::access'
+    webinar_presentation: '\d+'
+  options:
+    parameters:
+      webinar_presentation:
+        type: entity:node
+
+txc_webinar_reports.staff_webinar_report:
+  path: '/staff/report/quiz-results/webinar/{webinar_presentation}'
+  defaults:
+    _controller: '\Drupal\txc_webinar_reports\Controller\WebinarClientReportController::download'
+    _title: 'Staff Webinar Report'
+  requirements:
+    _custom_access: '\Drupal\txc_webinar_reports\Controller\WebinarClientReportController::staffAccess'
+    webinar_presentation: '\d+'
+  options:
+    parameters:
+      webinar_presentation:
+        type: entity:node
+
+txc_webinar_reports.presenter_webinar_report:
+  path: '/presenters/report/quiz-results/webinar/{webinar_presentation}'
+  defaults:
+    _controller: '\Drupal\txc_webinar_reports\Controller\WebinarClientReportController::download'
+    _title: 'Presenter Webinar Report'
+  requirements:
+    _custom_access: '\Drupal\txc_webinar_reports\Controller\WebinarClientReportController::presenterAccess'
+    webinar_presentation: '\d+'
+  options:
+    parameters:
+      webinar_presentation:
+        type: entity:node

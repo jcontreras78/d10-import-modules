@@ -120,10 +120,12 @@ class GoToWebinarCsvParser {
    */
   protected function extractAttendees(array $rows, array $metadata): array {
     $attendeeHeaderIndex = NULL;
+    $sourceIndex = NULL;
     $headers = [];
     $startPoll = NULL;
     $lastPoll = NULL;
     $startSurvey = NULL;
+    $lastSurvey = NULL;
     $startWebinar = NULL;
     $lastWebinar = NULL;
     $inAttendeeSection = FALSE;
@@ -135,10 +137,20 @@ class GoToWebinarCsvParser {
       $firstCell = trim($row[0]);
       if ($firstCell === 'Attendee Details') {
         $inAttendeeSection = TRUE;
-        for ($i = 9; $i < count($row); $i++) {
-          if (!empty(trim($row[$i]))) {
+        $lastColumn = count($row) - 1;
+        for ($i = 9; $i <= $lastColumn; $i++) {
+          $header = trim((string) ($row[$i] ?? ''));
+          if ($header === '') {
+            continue;
+          }
+          $normalized = strtolower($header);
+          if ($startPoll === NULL && str_starts_with($normalized, 'webinar poll')) {
+            $startPoll = $i;
+            continue;
+          }
+          if ($startSurvey === NULL && str_starts_with($normalized, 'webinar survey')) {
             $startSurvey = $i;
-            break;
+            continue;
           }
         }
       }
@@ -148,33 +160,64 @@ class GoToWebinarCsvParser {
       if ($firstCell === 'Attended') {
         $attendeeHeaderIndex = $index;
         $headers = $row;
-        $lastColumn = count($row) - 1;
-        for ($i = 9; $i < $lastColumn; $i++) {
-          if ($startWebinar === NULL && stripos($row[$i], 'Webinar Question') !== FALSE) {
-            $startWebinar = $i;
+        foreach ($headers as $index => $header) {
+          if (is_string($header) && strtolower(trim($header)) === 'source') {
+            $sourceIndex = $index;
             break;
           }
         }
-        if ($startWebinar === NULL) {
-          if ($startSurvey === NULL) {
-            if ($lastColumn > 8) {
-              $startPoll = 9;
-              $lastPoll = $lastColumn;
-            }
+        $lastColumn = count($row) - 1;
+        for ($i = 9; $i <= $lastColumn; $i++) {
+          $header = trim((string) ($row[$i] ?? ''));
+          if ($header === '') {
+            continue;
           }
-          else {
-            if ($startSurvey > 9) {
-              $startPoll = 9;
-              $lastPoll = $startSurvey - 1;
-            }
+          $normalized = strtolower($header);
+          if ($startPoll === NULL && str_starts_with($normalized, 'webinar poll')) {
+            $startPoll = $i;
+            continue;
+          }
+          if ($startSurvey === NULL && str_starts_with($normalized, 'webinar survey')) {
+            $startSurvey = $i;
+            continue;
+          }
+          if ($startWebinar === NULL && stripos($header, 'Webinar Question 1') !== FALSE) {
+            $startWebinar = $i;
+            continue;
           }
         }
-        else {
-          if ($startWebinar > 9) {
-            $startPoll = 9;
-            $lastPoll = $startWebinar - 1;
+
+        if ($startPoll !== NULL && $startPoll > 8) {
+          $pollEnd = $lastColumn;
+          if ($startWebinar !== NULL && $startWebinar > $startPoll && $startWebinar - 1 < $pollEnd) {
+            $pollEnd = $startWebinar - 1;
           }
-          $lastWebinar = ($startSurvey === NULL) ? $lastColumn : $startSurvey - 1;
+          if ($startSurvey !== NULL && $startSurvey > $startPoll && $startSurvey - 1 < $pollEnd) {
+            $pollEnd = $startSurvey - 1;
+          }
+          if ($pollEnd >= $startPoll) {
+            $lastPoll = $pollEnd;
+          }
+        }
+
+        if ($startWebinar !== NULL) {
+          $webinarEnd = $lastColumn;
+          if ($startSurvey !== NULL && $startSurvey > $startWebinar && $startSurvey - 1 < $webinarEnd) {
+            $webinarEnd = $startSurvey - 1;
+          }
+          if ($webinarEnd >= $startWebinar) {
+            $lastWebinar = $webinarEnd;
+          }
+        }
+
+        if ($startSurvey !== NULL && $startSurvey > 8) {
+          $surveyEnd = $lastColumn;
+          if ($startWebinar !== NULL && $startWebinar > $startSurvey && $startWebinar - 1 < $surveyEnd) {
+            $surveyEnd = $startWebinar - 1;
+          }
+          if ($surveyEnd >= $startSurvey) {
+            $lastSurvey = $surveyEnd;
+          }
         }
         break;
       }
@@ -197,17 +240,18 @@ class GoToWebinarCsvParser {
       if ($email === '') {
         continue;
       }
+      $source = $sourceIndex !== NULL ? trim($row[$sourceIndex] ?? '') : '';
 
       $registration = isset($row[5]) ? strtotime($row[5]) : NULL;
       $rawJoinLeave = $row[6] ?? '';
       $calc = $this->attendanceCalculator->calculate($rawJoinLeave, $metadata['actual_start']);
       $minutes = $calc['minutes'];
 
-      $pollResponses = $this->collectRangeValues($row, $headers, $startPoll, $lastPoll);
-      $webinarResponses = $this->collectRangeValues($row, $headers, $startWebinar, $lastWebinar);
+      $pollResponses = $this->filterResponsesWithAnswers($this->collectRangeValues($row, $headers, $startPoll, $lastPoll));
+      $webinarResponses = $this->filterResponsesWithAnswers($this->collectRangeValues($row, $headers, $startWebinar, $lastWebinar));
       $surveyResponses = [];
-      if ($startSurvey !== NULL) {
-        $surveyResponses = $this->collectRangeValues($row, $headers, $startSurvey, count($headers) - 1);
+      if ($startSurvey !== NULL && $lastSurvey !== NULL) {
+        $surveyResponses = $this->filterResponsesWithAnswers($this->collectRangeValues($row, $headers, $startSurvey, $lastSurvey));
       }
       $pollPairs = $this->buildQuestionAnswerPairs($pollResponses);
       $webinarPairs = $this->buildQuestionAnswerPairs($webinarResponses);
@@ -218,6 +262,7 @@ class GoToWebinarCsvParser {
         'first_name' => trim($row[3] ?? ''),
         'last_name' => trim($row[2] ?? ''),
         'interest_rating' => trim($row[1] ?? ''),
+        'source' => $source,
         'registration_time' => $registration ?: NULL,
         'raw_join_leave' => $rawJoinLeave,
         'time_start' => $calc['time_start'],
@@ -294,6 +339,21 @@ class GoToWebinarCsvParser {
       ];
     }
     return $pairs;
+  }
+
+  /**
+   * Keep only responses that have a non-empty answer.
+   */
+  protected function filterResponsesWithAnswers(array $responses): array {
+    $filtered = [];
+    foreach ($responses as $question => $answer) {
+      $answer = trim((string) $answer);
+      if ($answer === '') {
+        continue;
+      }
+      $filtered[$question] = $answer;
+    }
+    return $filtered;
   }
 
 }

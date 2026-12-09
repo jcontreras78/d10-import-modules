@@ -4,7 +4,6 @@ namespace Drupal\credited_hours_formatter\Plugin\Field\FieldFormatter;
 
 use Drupal\Core\Field\FieldItemListInterface;
 use Drupal\Core\Field\Plugin\Field\FieldFormatter\EntityReferenceFormatterBase;
-use Drupal\node\Entity\Node;
 
 /**
  * Plugin implementation of the 'CreditedHoursFormatter' formatter.
@@ -23,52 +22,52 @@ class CreditedHoursFormatter extends EntityReferenceFormatterBase {
    * Implements viewElements().
    */
   public function viewElements(FieldItemListInterface $items, $langcode) {
-    /**
-     * @var string[] Elements to render
-     */
     $elements = [];
-    $credit_hours_str = $items->getEntity()->get('field_course_credit_hours')->getValue()[0]['value'];
+    $host = $items->getEntity();
+    $credit_hours_field = $host->hasField('field_course_credit_hours') ? $host->get('field_course_credit_hours') : NULL;
+    $credit_hours_str = $credit_hours_field && !$credit_hours_field->isEmpty()
+      ? (string) ($credit_hours_field->first()->value ?? '')
+      : '';
 
     /** @var \Drupal\Core\Entity\FieldableEntityInterface $entity */
     $entities = $this->getEntitiesToView($items, $langcode);
 
-    if (is_float((float) $credit_hours_str)) {
-      $credit_hours = floatval($credit_hours_str);
-      foreach ($entities as $delta => $entity) {
-
-        /** @var Drupal\node\Entity\Node $entity */
-        $fields = $entity->getFields();
-
-        /** @var Drupal\Core\Field\EntityReferenceFieldItemList */
-        $credit_issuer_id = $fields['field_credit_issuer']->getValue()[0]['target_id'];
-        // TODO: Retrieve the credit issuer's image for display
-        // dump($fields['field_image']); exit();
-        $credit_issuer = Node::load($credit_issuer_id);
-        $credit_issuer_abbr = $credit_issuer->get('field_abbreviation')->getValue()[0]['value'];
-
-        /** @var string */
-        $conv_factor_str = $fields['field_credit_conversion_factor']->getValue()[0]['value'];
-
-        // Check for a valid conv_factor.
-        if (is_float((float) $conv_factor_str)) {
-          $conv_factor = floatval($conv_factor_str);
-          $creditable_hours = $conv_factor * $credit_hours;
-        }
-        else {
-          // The factor was not a valid number, so we assume it's 0.
-          $creditable_hours = 0;
-        }
-        $elements[$delta] = [
-          '#markup' => "$creditable_hours $credit_issuer_abbr " . $fields['title']->getValue()[0]['value'],
-        ];
-
-      }
-    }
-    else {
+    if (!is_numeric($credit_hours_str)) {
       $elements[0] = [
-        '#markup' => "Course Credit Hours is not a valid number",
+        '#markup' => 'Course Credit Hours is not a valid number',
+      ];
+      return $elements;
+    }
+
+    $credit_hours = (float) $credit_hours_str;
+
+    foreach ($entities as $delta => $entity) {
+      $creditIssuerAbbr = '';
+      $convFactor = 0.0;
+      $title = $entity->label() ?? '';
+
+      if ($entity->hasField('field_credit_conversion_factor') && !$entity->get('field_credit_conversion_factor')->isEmpty()) {
+        $conv_factor_str = (string) ($entity->get('field_credit_conversion_factor')->first()->value ?? '');
+        if (is_numeric($conv_factor_str)) {
+          $convFactor = (float) $conv_factor_str;
+        }
+      }
+
+      if ($entity->hasField('field_credit_issuer') && !$entity->get('field_credit_issuer')->isEmpty()) {
+        $creditIssuer = $entity->get('field_credit_issuer')->entity;
+        if ($creditIssuer && $creditIssuer->hasField('field_abbreviation') && !$creditIssuer->get('field_abbreviation')->isEmpty()) {
+          $creditIssuerAbbr = (string) ($creditIssuer->get('field_abbreviation')->first()->value ?? '');
+        }
+      }
+
+      $creditable_hours = $convFactor * $credit_hours;
+      $markup = trim(sprintf('%s %s %s', $creditable_hours, $creditIssuerAbbr, $title));
+
+      $elements[$delta] = [
+        '#markup' => $markup,
       ];
     }
+
     return $elements;
   }
 

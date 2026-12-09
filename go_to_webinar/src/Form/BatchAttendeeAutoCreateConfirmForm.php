@@ -47,7 +47,7 @@ class BatchAttendeeAutoCreateConfirmForm extends ConfirmFormBase {
     $payload = $key ? $this->tempStoreFactory->get('go_to_webinar.bulk')->get($key) : NULL;
     if (!$key || empty($payload) || $payload['action'] !== 'auto_create_users' || (int) $payload['batch_id'] !== (int) $batch) {
       $this->messenger()->addError($this->t('The bulk operation could not be found or has expired.'));
-      $form_state->setRedirect('go_to_webinar.manage_attendance_batch', ['webinar_id' => (string) $batch]);
+      $form_state->setRedirect('go_to_webinar.manage_attendance_batch', ['batch' => (int) $batch]);
       return $form;
     }
     $this->payload = $payload;
@@ -114,7 +114,7 @@ class BatchAttendeeAutoCreateConfirmForm extends ConfirmFormBase {
    */
   public function getCancelUrl(): Url {
     $label = $this->payload['batch_label'] ?? (string) ($this->payload['batch_id'] ?? '');
-    return Url::fromRoute('go_to_webinar.manage_attendance_batch', ['webinar_id' => $label]);
+    return Url::fromRoute('go_to_webinar.manage_attendance_batch', ['batch' => (int) $label]);
   }
 
   /**
@@ -127,6 +127,13 @@ class BatchAttendeeAutoCreateConfirmForm extends ConfirmFormBase {
     }
     if (!empty($result['skipped'])) {
       $this->messenger()->addWarning($this->t('@count attendees skipped (already assigned or missing email).', ['@count' => $result['skipped']]));
+    }
+    if (!empty($this->payload['batch_id'])) {
+      $this->batchStorage->logBatchEvent((int) $this->payload['batch_id'], 'batch_auto_create_users', sprintf('User [%d] auto-created users for attendees.', (int) \Drupal::currentUser()->id()), [
+        'attendee_ids' => $this->payload['attendee_ids'] ?? [],
+        'created' => (int) ($result['created'] ?? 0),
+        'skipped' => (int) ($result['skipped'] ?? 0),
+      ]);
     }
     $this->tempStoreFactory->get('go_to_webinar.bulk')->delete($this->tempKey);
     $form_state->setRedirectUrl($this->getCancelUrl());

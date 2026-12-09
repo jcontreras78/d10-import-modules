@@ -10,6 +10,15 @@ use Drupal\quiz\Entity\Quiz;
 class TxcImportWebinarResultsCommands extends TxcImportQuizResultsCommands {
 
   /**
+   * Override to prevent Drush from registering quiz-results on the webinar class.
+   *
+   * Intentionally no @command annotation here.
+   */
+  public function importQuizResults(array $options = ['no-update' => FALSE, 'force-update' => FALSE, 'continue' => FALSE, 'check-quizes' => FALSE, 'skip-report' => FALSE, 'clean-orphans-only' => FALSE]) {
+    return parent::importQuizResults($options);
+  }
+
+  /**
    * Webinar imports use their own directories and CSV structure.
    */
   protected string $importDirectory = DRUPAL_ROOT . '/../D7_exports/webinar-results/';
@@ -139,6 +148,9 @@ class TxcImportWebinarResultsCommands extends TxcImportQuizResultsCommands {
       'title' => $label,
     ]);
     $quiz->setUnpublished();
+    if ($quiz->hasField('status')) {
+      $quiz->set('status', 0);
+    }
     if ($quiz->hasField('field_old_website_content_id')) {
       $quiz->set('field_old_website_content_id', $oldQuizId);
     }

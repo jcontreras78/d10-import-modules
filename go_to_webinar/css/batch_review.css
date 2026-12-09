@@ -92,6 +92,9 @@
 .go-to-webinar-batch-table tr.go-to-webinar-row-debug td.select {
   display: none;
 }
+.go-to-webinar-batch-table tr.go-to-webinar-row-debug td:first-child {
+  display: none;
+}
 .go-to-webinar-batch-table tr.go-to-webinar-row-debug td {
   background: #fafafa;
 }
@@ -101,4 +104,35 @@
   text-align: left;
   font-size: 11px;
   font-family: monospace;
+}
+
+
+#drupal-modal {
+  overflow: visible !important;
+}
+
+.ui-autocomplete.ui-front {
+  display: block !important;
+  /* width: 100% !important; */
+}
+.ui-autocomplete .ui-menu-item {
+  display: block !important;
+  width: calc(100% - 20px) !important;
+}
+.ui-autocomplete .ui-menu-item-wrapper {
+  display: block !important;
+  width: 100% !important;
+}
+
+
+.go-to-webinar-batch-table th {
+  color: black;
+}
+
+.go-to-webinar-batch-table th a {
+  color: #2d4d5d;
+}
+
+#drupal-modal {
+  overflow: scroll !important;
 }

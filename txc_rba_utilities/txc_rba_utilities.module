@@ -8,6 +8,8 @@
 // Sanity check: Log and confirm the detected DB driver before executing any logic.
 use Drupal\Core\Database\Database;
 use Drupal\Core\Entity\EntityTypeInterface;
+use Drupal\views\Plugin\views\query\Sql;
+use Drupal\views\ViewExecutable;
 
 /**
  * Ensures the anonymous user record (UID 0) exists.
@@ -126,4 +128,352 @@ function txc_rba_utilities_entity_type_alter(array &$entity_types) {
     // Swap the content entity class with our subclass.
     $entity_types['quiz_result']->setClass(\Drupal\txc_rba_utilities\Entity\QuizResult::class);
   }
+}
+
+/**
+ * Implements hook_views_query_alter().
+ *
+ * Normalizes relative "first day of ..." date expressions to exact calendar
+ * boundaries to avoid variable-length second offsets.
+ */
+function txc_rba_utilities_views_query_alter(ViewExecutable $view, $query) {
+  if (!$query instanceof Sql || empty($query->where)) {
+    return;
+  }
+
+  $logger = \Drupal::logger('txc_rba_utilities');
+
+  $now = new \DateTimeImmutable('now', new \DateTimeZone(date_default_timezone_get()));
+  $updated = 0;
+
+  // Build exact timestamp constraints from configured date filters that use
+  // supported "first day of ..." expressions.
+  $filters = _txc_rba_utilities_get_merged_display_filters($view);
+  $compiled_constraints = [];
+  foreach ($filters as $filter) {
+    if (empty($filter['plugin_id']) || $filter['plugin_id'] !== 'date') {
+      continue;
+    }
+    if (empty($filter['table']) || empty($filter['field']) || empty($filter['operator'])) {
+      continue;
+    }
+    $compiled = _txc_rba_utilities_compile_filter_constraints($filter, $now);
+    if ($compiled) {
+      $compiled_constraints[$filter['table'] . '.' . $filter['field']] = $compiled;
+    }
+  }
+
+  foreach ($query->where as $group_index => &$group) {
+    if (empty($group['conditions']) || !is_array($group['conditions'])) {
+      continue;
+    }
+
+    $new_conditions = [];
+    foreach ($group['conditions'] as $condition_index => &$condition) {
+      // Keep original condition by default; only replace on explicit match.
+      $keep_condition = true;
+
+      if (empty($condition['field']) || !is_string($condition['field'])) {
+        $new_conditions[] = $condition;
+        continue;
+      }
+      if (!_txc_rba_utilities_is_probable_date_field($condition['field'])) {
+        $new_conditions[] = $condition;
+        continue;
+      }
+      if (!array_key_exists('value', $condition)) {
+        $new_conditions[] = $condition;
+        continue;
+      }
+
+      // If Views compiled this as a CURRENT_TIME formula, replace with exact
+      // timestamp constraints derived from display filter configuration.
+      $replaced_formula = false;
+      if (
+        isset($condition['operator'], $condition['field']) &&
+        $condition['operator'] === 'formula' &&
+        is_string($condition['field']) &&
+        strpos($condition['field'], '***CURRENT_TIME***') !== FALSE
+      ) {
+        $matched_formula = false;
+        foreach ($compiled_constraints as $field_ref => $clauses) {
+          // Match by full field ref OR by trailing column name to handle
+          // Views formula variations.
+          $column = substr($field_ref, strrpos($field_ref, '.') + 1);
+          if (
+            strpos($condition['field'], $field_ref) === FALSE &&
+            strpos($condition['field'], '.' . $column . ' ') === FALSE &&
+            strpos($condition['field'], '.' . $column . ' BETWEEN') === FALSE
+          ) {
+            continue;
+          }
+          $matched_formula = true;
+          $resolved_field_ref = _txc_rba_utilities_resolve_formula_field_reference($condition['field'], $field_ref, $column);
+          foreach ($clauses as $clause) {
+            $new_conditions[] = [
+              'field' => str_replace($field_ref, $resolved_field_ref, $clause['sql']),
+              'value' => $clause['args'],
+              'operator' => 'formula',
+            ];
+          }
+          $updated++;
+          $replaced_formula = true;
+          $keep_condition = false;
+          break;
+        }
+      }
+      if ($keep_condition && !$replaced_formula) {
+        $new_conditions[] = $condition;
+      }
+    }
+    $group['conditions'] = $new_conditions;
+  }
+
+  // Keep this notice block for future debugging, but disable it in normal
+  // runtime to avoid noisy logs.
+  // if ($updated > 0) {
+  //   $logger->notice(
+  //     'Adjusted relative date filters for view={view} display={display}; replaced_conditions={count}',
+  //     [
+  //       'view' => $view->id(),
+  //       'display' => $view->current_display ?? 'unknown',
+  //       'count' => $updated,
+  //     ]
+  //   );
+  // }
+}
+
+/**
+ * Gets merged filters from default display + current display overrides.
+ */
+function _txc_rba_utilities_get_merged_display_filters(ViewExecutable $view): array {
+  $displays = (array) $view->storage->get('display');
+  $default_filters = (array) (($displays['default']['display_options']['filters'] ?? []));
+  $current = $view->current_display ?: 'default';
+  $current_filters = (array) (($displays[$current]['display_options']['filters'] ?? []));
+  return $current_filters + $default_filters;
+}
+
+/**
+ * Converts supported relative expressions to fixed UNIX timestamps.
+ */
+function _txc_rba_utilities_normalize_time_boundary_value($value, \DateTimeImmutable $now) {
+  if (is_array($value)) {
+    foreach ($value as $key => $item) {
+      $value[$key] = _txc_rba_utilities_normalize_time_boundary_value($item, $now);
+    }
+    return $value;
+  }
+
+  if (!is_string($value)) {
+    return $value;
+  }
+
+  $normalized = strtolower(trim($value));
+  if (!_txc_rba_utilities_is_supported_first_day_offset($normalized)) {
+    return $value;
+  }
+  $expression = _txc_rba_utilities_build_strtotime_expression($normalized);
+  if ($expression === NULL) {
+    return $value;
+  }
+
+  $ts = strtotime($expression, $now->getTimestamp());
+  return $ts !== FALSE ? $ts : $value;
+}
+
+/**
+ * Implements hook_form_BASE_FORM_ID_alter() for field config edit forms.
+ */
+function txc_rba_utilities_form_field_config_edit_form_alter(array &$form, \Drupal\Core\Form\FormStateInterface $form_state, $form_id) {
+  $field_config = $form_state->getFormObject()->getEntity();
+  if (!$field_config instanceof \Drupal\field\Entity\FieldConfig) {
+    return;
+  }
+  if ($field_config->getFieldStorageDefinition()->getType() !== 'address') {
+    return;
+  }
+  if (!isset($form['settings']['available_countries'])) {
+    return;
+  }
+
+  // Keep Commerce behavior for the customer billing profile field.
+  if ($field_config->id() === 'profile.customer.address') {
+    return;
+  }
+
+  // Re-enable for other address fields (e.g. contact_information).
+  $form['settings']['available_countries']['#access'] = TRUE;
+  $form['settings']['available_countries']['#weight'] = -100;
+}
+
+/**
+ * Implements hook_form_BASE_FORM_ID_alter() for user account forms.
+ */
+function txc_rba_utilities_form_user_form_alter(array &$form, \Drupal\Core\Form\FormStateInterface $form_state, $form_id) {
+  $form['#validate'] = $form['#validate'] ?? [];
+  array_unshift($form['#validate'], '_txc_rba_utilities_normalize_user_roles_value');
+}
+
+/**
+ * Ensures user account validation always receives a roles array.
+ */
+function _txc_rba_utilities_normalize_user_roles_value(array &$form, \Drupal\Core\Form\FormStateInterface $form_state) {
+  if ($form_state->getValue('roles') === NULL) {
+    $form_state->setValue('roles', []);
+  }
+}
+
+
+
+
+
+/**
+ * Determines whether a SQL field reference likely represents date/time data.
+ */
+function _txc_rba_utilities_is_probable_date_field(string $field): bool {
+  $field = strtolower($field);
+  $needles = ['date', 'time', 'created', 'changed', 'timestamp', 'start', 'end'];
+
+  foreach ($needles as $needle) {
+    if (strpos($field, $needle) !== FALSE) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Restricts normalization to supported "first day of ..." offset phrases.
+ */
+function _txc_rba_utilities_is_supported_first_day_offset(string $value): bool {
+  return _txc_rba_utilities_build_strtotime_expression($value) !== NULL;
+}
+
+/**
+ * Compiles a Views date filter config row into concrete SQL where clauses.
+ */
+function _txc_rba_utilities_compile_filter_constraints(array $filter, \DateTimeImmutable $now): array {
+  $field_ref = $filter['table'] . '.' . $filter['field'];
+  $op = strtoupper((string) $filter['operator']);
+  $value = $filter['value'] ?? NULL;
+  $clauses = [];
+
+  if ($op === 'BETWEEN' && is_array($value)) {
+    $min = _txc_rba_utilities_parse_first_day_to_timestamp($value['min'] ?? '', $now);
+    $max = _txc_rba_utilities_parse_first_day_to_timestamp($value['max'] ?? '', $now);
+    if ($min !== NULL) {
+      $clauses[] = [
+        'sql' => "$field_ref >= :txc_rba_min",
+        'args' => [':txc_rba_min' => $min],
+      ];
+    }
+    if ($max !== NULL) {
+      $clauses[] = [
+        'sql' => "$field_ref < :txc_rba_max",
+        'args' => [':txc_rba_max' => $max],
+      ];
+    }
+    return $clauses;
+  }
+
+  if (!is_array($value)) {
+    $single_value = (string) $value;
+  }
+  else {
+    // Views date filter commonly stores single-operator values in ['value'].
+    $single_value = isset($value['value']) && is_string($value['value']) ? $value['value'] : '';
+  }
+
+  if ($single_value !== '') {
+    $ts = _txc_rba_utilities_parse_first_day_to_timestamp($single_value, $now);
+    if ($ts !== NULL && in_array($op, ['>=', '>', '<', '<='], TRUE)) {
+      $clauses[] = [
+        'sql' => "$field_ref $op :txc_rba_val",
+        'args' => [':txc_rba_val' => $ts],
+      ];
+    }
+  }
+
+  return $clauses;
+}
+
+/**
+ * Resolves the concrete SQL field reference used inside a Views formula.
+ */
+function _txc_rba_utilities_resolve_formula_field_reference(string $formula, string $configured_field_ref, string $column): string {
+  if (strpos($formula, $configured_field_ref) !== FALSE) {
+    return $configured_field_ref;
+  }
+
+  if (preg_match('/([A-Za-z0-9_]+)\.' . preg_quote($column, '/') . '\b/', $formula, $matches)) {
+    return $matches[1] . '.' . $column;
+  }
+
+  return $configured_field_ref;
+}
+
+/**
+ * Converts supported first-day expressions to timestamp, or NULL.
+ */
+function _txc_rba_utilities_parse_first_day_to_timestamp(string $value, \DateTimeImmutable $now): ?int {
+  $normalized = strtolower(trim($value));
+  // Normalize optional time suffix so both
+  // "first day of previous month" and
+  // "first day of previous month 00:00:00" are supported.
+  $normalized = preg_replace('/\s+\d{1,2}:\d{2}:\d{2}$/', '', $normalized);
+
+  if (!_txc_rba_utilities_is_supported_first_day_offset($normalized)) {
+    return NULL;
+  }
+  $mapped = _txc_rba_utilities_normalize_time_boundary_value($normalized, $now);
+  return is_int($mapped) ? $mapped : NULL;
+}
+
+/**
+ * Builds a strtotime expression from "first/last day of ..." style phrases.
+ */
+function _txc_rba_utilities_build_strtotime_expression(string $value): ?string {
+  $value = strtolower(trim($value));
+  $value = preg_replace('/\s+\d{1,2}:\d{2}:\d{2}$/', '', $value);
+  if (!preg_match('/^(first|last)\s+day\s+of\s+(.+)$/', $value, $m)) {
+    return NULL;
+  }
+
+  $edge = $m[1];
+  $period = trim($m[2]);
+  $period = str_replace('previous', 'last', $period);
+
+  // Normalize day aliases.
+  if ($period === 'this day') {
+    $period = 'today';
+  }
+
+  if ($period === 'today') {
+    return $edge === 'first' ? 'today 00:00:00' : 'today 23:59:59';
+  }
+
+  if ($period === 'this week') {
+    return $edge === 'first' ? 'monday this week 00:00:00' : 'sunday this week 23:59:59';
+  }
+  if ($period === 'last week') {
+    return $edge === 'first' ? 'monday last week 00:00:00' : 'sunday last week 23:59:59';
+  }
+
+  if ($period === 'this year') {
+    return $edge === 'first' ? 'first day of january this year 00:00:00' : 'last day of december this year 23:59:59';
+  }
+  if ($period === 'last year') {
+    return $edge === 'first' ? 'first day of january last year 00:00:00' : 'last day of december last year 23:59:59';
+  }
+  if ($period === 'next year') {
+    return $edge === 'first' ? 'first day of january next year 00:00:00' : 'last day of december next year 23:59:59';
+  }
+
+  // Generic fallback for month-like phrases and explicit dates.
+  if ($edge === 'first') {
+    return "first day of {$period} 00:00:00";
+  }
+  return "last day of {$period} 23:59:59";
 }

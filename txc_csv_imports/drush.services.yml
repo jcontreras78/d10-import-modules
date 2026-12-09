@@ -49,3 +49,20 @@ services:
     class: Drupal\txc_csv_imports\Commands\TxcImportRunAllCommands
     tags:
       - { name: drush.command }
+
+  txc_csv_imports.fix_csv_files:
+    class: Drupal\txc_csv_imports\Commands\TxcFixCsvFilesCommands
+    tags:
+      - { name: drush.command }
+
+  txc_csv_imports.update_email_sent:
+    class: Drupal\txc_csv_imports\Commands\TxcUpdateEmailSentCommands
+    arguments: ['@database']
+    tags:
+      - { name: drush.command }
+
+  txc_csv_imports.update_user_notification:
+    class: Drupal\txc_csv_imports\Commands\TxcUpdateUserNotificationCommands
+    arguments: ['@database', '@entity_type.manager']
+    tags:
+      - { name: drush.command }

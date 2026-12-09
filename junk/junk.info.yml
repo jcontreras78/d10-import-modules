@@ -1,0 +1,7 @@
+name: Junk
+core_version_requirement: ^10 || ^11
+type: module
+description: 'Temporary debug overrides and diagnostics.'
+package: Custom
+dependencies:
+  - drupal:views

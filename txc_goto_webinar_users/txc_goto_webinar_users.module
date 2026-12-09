@@ -55,8 +55,13 @@ function txc_goto_webinar_users_webform_submission_form_alter(array &$form, Form
   if (!isset($form['#validate']) || !is_array($form['#validate'])) {
     $form['#validate'] = [];
   }
+  if (!isset($form['#submit']) || !is_array($form['#submit'])) {
+    $form['#submit'] = [];
+  }
 
   array_unshift($form['#validate'], 'txc_goto_webinar_users_webform_submission_validate');
+  array_unshift($form['#submit'], 'txc_goto_webinar_users_webform_submission_submit_logger');
+  txc_goto_webinar_users_attach_action_handlers($form);
   \Drupal::logger('txc_goto_webinar_users')->debug('Validation handler attached for submission @sid.', [
     '@sid' => $submission->id(),
   ]);
@@ -75,6 +80,14 @@ function txc_goto_webinar_users_webform_submission_validate(array &$form, FormSt
   if (!$submission instanceof WebformSubmissionInterface) {
     return;
   }
+  $webform = $submission->getWebform();
+  $account = $submission->getOwner();
+  \Drupal::logger('txc_goto_webinar_users')->debug('Starting webinar registration validation for submission @sid (webform @webform_id, user @uid, email @email).', [
+    '@sid' => $submission->id(),
+    '@webform_id' => $webform ? $webform->id() : 'unknown',
+    '@uid' => $account ? $account->id() : 0,
+    '@email' => ($account && method_exists($account, 'getEmail')) ? $account->getEmail() : 'unknown',
+  ]);
 
   /** @var \Drupal\txc_goto_webinar_users\Service\WebinarRegistrar $registrar */
   $registrar = \Drupal::service('txc_goto_webinar_users.registrar');
@@ -83,13 +96,104 @@ function txc_goto_webinar_users_webform_submission_validate(array &$form, FormSt
     $result = $registrar->registerSubmission($submission, $form_state);
 
     if (!empty($result['join_link'])) {
-      $submission->setElementData('join_link', $result['join_link']);
-      $form_state->setValue('join_link', $result['join_link']);
+      $joinLinkValue = txc_goto_webinar_users_build_join_link_value($submission, $result['join_link']);
+      $submission->setElementData('join_link', $joinLinkValue);
+      $form_state->setValue('join_link', $joinLinkValue);
     }
+    \Drupal::logger('txc_goto_webinar_users')->debug('Webinar registration validation completed for submission @sid. join_link_present=@join_link', [
+      '@sid' => $submission->id(),
+      '@join_link' => !empty($result['join_link']) ? 'yes' : 'no',
+    ]);
   }
   catch (\Drupal\txc_goto_webinar_users\Exception\WebinarRegistrationException $exception) {
+    \Drupal::logger('txc_goto_webinar_users')->error('GoTo webinar registration failed for submission @sid (webform @webform_id, user @uid, email @email): @message', [
+      '@sid' => $submission->id(),
+      '@webform_id' => $webform ? $webform->id() : 'unknown',
+      '@uid' => $account ? $account->id() : 0,
+      '@email' => ($account && method_exists($account, 'getEmail')) ? $account->getEmail() : 'unknown',
+      '@message' => $exception->getMessage(),
+    ]);
     $form_state->setErrorByName('', t('Registration failed, please contact Ron Blank about this registration error'));
   }
+  catch (\Throwable $throwable) {
+    \Drupal::logger('txc_goto_webinar_users')->error('Unexpected exception during webinar registration validation for submission @sid (webform @webform_id, user @uid, email @email): @type - @message', [
+      '@sid' => $submission->id(),
+      '@webform_id' => $webform ? $webform->id() : 'unknown',
+      '@uid' => $account ? $account->id() : 0,
+      '@email' => ($account && method_exists($account, 'getEmail')) ? $account->getEmail() : 'unknown',
+      '@type' => get_class($throwable),
+      '@message' => $throwable->getMessage(),
+    ]);
+    $form_state->setErrorByName('', t('Registration failed, please contact Ron Blank about this registration error'));
+  }
+}
+
+/**
+ * Submit logger for webinar registration webforms.
+ */
+function txc_goto_webinar_users_webform_submission_submit_logger(array &$form, FormStateInterface $form_state) {
+  $formObject = $form_state->getFormObject();
+  if (!$formObject || !method_exists($formObject, 'getEntity')) {
+    return;
+  }
+
+  $submission = $formObject->getEntity();
+  if (!$submission instanceof WebformSubmissionInterface) {
+    return;
+  }
+
+  $webform = $submission->getWebform();
+  $errors = $form_state->getErrors();
+  $joinLink = $submission->getElementData('join_link');
+  if (is_array($joinLink)) {
+    $joinLink = $joinLink['url'] ?? '';
+  }
+  \Drupal::logger('txc_goto_webinar_users')->debug('Submit handler reached for submission @sid (webform @webform_id). form_errors=@count join_link=@join_link', [
+    '@sid' => $submission->id(),
+    '@webform_id' => $webform ? $webform->id() : 'unknown',
+    '@count' => count($errors),
+    '@join_link' => (string) $joinLink,
+  ]);
+  if (!empty($errors)) {
+    \Drupal::logger('txc_goto_webinar_users')->error('Submission @sid blocked before save due to form errors: @errors', [
+      '@sid' => $submission->id(),
+      '@errors' => json_encode($errors, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+    ]);
+  }
+}
+
+/**
+ * Implements hook_webform_submission_presave().
+ */
+function txc_goto_webinar_users_webform_submission_presave(WebformSubmissionInterface $webform_submission) {
+  $webform = $webform_submission->getWebform();
+  \Drupal::logger('txc_goto_webinar_users')->debug('Presave called for submission @sid (webform @webform_id, is_new @is_new).', [
+    '@sid' => $webform_submission->id(),
+    '@webform_id' => $webform ? $webform->id() : 'unknown',
+    '@is_new' => $webform_submission->isNew() ? 'yes' : 'no',
+  ]);
+}
+
+/**
+ * Implements hook_webform_submission_insert().
+ */
+function txc_goto_webinar_users_webform_submission_insert(WebformSubmissionInterface $webform_submission) {
+  $webform = $webform_submission->getWebform();
+  \Drupal::logger('txc_goto_webinar_users')->notice('Submission @sid saved (insert) for webform @webform_id.', [
+    '@sid' => $webform_submission->id(),
+    '@webform_id' => $webform ? $webform->id() : 'unknown',
+  ]);
+}
+
+/**
+ * Implements hook_webform_submission_update().
+ */
+function txc_goto_webinar_users_webform_submission_update(WebformSubmissionInterface $webform_submission) {
+  $webform = $webform_submission->getWebform();
+  \Drupal::logger('txc_goto_webinar_users')->notice('Submission @sid saved (update) for webform @webform_id.', [
+    '@sid' => $webform_submission->id(),
+    '@webform_id' => $webform ? $webform->id() : 'unknown',
+  ]);
 }
 
 /**
@@ -110,4 +214,55 @@ function txc_goto_webinar_users_find_value_by_key($data, string $needle) {
     }
   }
   return NULL;
+}
+
+/**
+ * Normalizes join link element values for different webform element types.
+ */
+function txc_goto_webinar_users_build_join_link_value(WebformSubmissionInterface $submission, string $join_link) {
+  $join_link = trim($join_link);
+  $webform = $submission->getWebform();
+  $element = $webform ? $webform->getElement('join_link') : NULL;
+
+  if (($element['#type'] ?? NULL) === 'webform_link') {
+    return [
+      'title' => '',
+      'url' => $join_link,
+    ];
+  }
+
+  return $join_link;
+}
+
+/**
+ * Attaches validation and submit handlers to action buttons for Ajax submits.
+ */
+function txc_goto_webinar_users_attach_action_handlers(array &$form): void {
+  if (empty($form['actions']) || !is_array($form['actions'])) {
+    return;
+  }
+
+  foreach ($form['actions'] as &$action) {
+    if (!is_array($action) || empty($action['#type'])) {
+      continue;
+    }
+
+    if (!in_array($action['#type'], ['submit', 'button'], TRUE)) {
+      continue;
+    }
+
+    if (!isset($action['#validate']) || !is_array($action['#validate'])) {
+      $action['#validate'] = [];
+    }
+    if (!in_array('txc_goto_webinar_users_webform_submission_validate', $action['#validate'], TRUE)) {
+      array_unshift($action['#validate'], 'txc_goto_webinar_users_webform_submission_validate');
+    }
+
+    if (!isset($action['#submit']) || !is_array($action['#submit'])) {
+      $action['#submit'] = [];
+    }
+    if (!in_array('txc_goto_webinar_users_webform_submission_submit_logger', $action['#submit'], TRUE)) {
+      array_unshift($action['#submit'], 'txc_goto_webinar_users_webform_submission_submit_logger');
+    }
+  }
 }

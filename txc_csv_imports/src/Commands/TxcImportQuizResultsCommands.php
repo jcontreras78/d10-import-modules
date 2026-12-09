@@ -6,6 +6,7 @@ use Drush\Commands\DrushCommands;
 use Drupal\Core\Database\Connection;
 use Drupal\Core\Entity\EntityFieldManagerInterface;
 use Drupal\Core\Entity\RevisionableInterface;
+use Drupal\quiz\Entity\Quiz;
 use Drupal\field\Entity\FieldConfig;
 use Drupal\field\Entity\FieldStorageConfig;
 use Drupal\layout_builder\LayoutBuilderEnabledInterface;
@@ -232,15 +233,42 @@ class TxcImportQuizResultsCommands extends DrushCommands {
   }
 
   protected function allowMissingQuizEntities(): bool {
-    return FALSE;
+    return !empty($this->createMissingQuizzesFromOption);
   }
 
   protected function shouldCreateMissingQuizEntities(): bool {
-    return FALSE;
+    return !empty($this->createMissingQuizzesFromOption);
   }
 
   protected function createPlaceholderQuizEntity($oldQuizId, ?string $quizTitle, string $typeKey): ?RevisionableInterface {
-    return NULL;
+    if (!$oldQuizId) {
+      return NULL;
+    }
+
+    $quizTypeStorage = \Drupal::entityTypeManager()->getStorage('quiz_type');
+    $quizTypes = $quizTypeStorage->loadMultiple();
+    if (empty($quizTypes)) {
+      $this->logger()->error('Cannot create placeholder quiz for legacy ID @old: no quiz bundles are available.', ['@old' => $oldQuizId]);
+      return NULL;
+    }
+
+    $bundle = array_key_exists('quiz', $quizTypes) ? 'quiz' : (string) array_key_first($quizTypes);
+    $label = $quizTitle ?: "D7_missing_quiz_import_holder_{$oldQuizId}";
+
+    $quiz = Quiz::create([
+      'type' => $bundle,
+      'title' => $label,
+    ]);
+    $quiz->setUnpublished();
+    if ($quiz->hasField('status')) {
+      $quiz->set('status', 0);
+    }
+    if ($quiz->hasField('field_old_website_content_id')) {
+      $quiz->set('field_old_website_content_id', $oldQuizId);
+    }
+    $quiz->save();
+
+    return $quiz;
   }
 
   protected function createMissingUsers(): bool {
@@ -248,7 +276,7 @@ class TxcImportQuizResultsCommands extends DrushCommands {
   }
 
   protected function allowMissingStartTime(): bool {
-    return FALSE;
+    return TRUE;
   }
 
   protected function getMissingDataLogPath(): string {
@@ -277,7 +305,7 @@ class TxcImportQuizResultsCommands extends DrushCommands {
    * Whether a completion timestamp is mandatory for the current importer.
    */
   protected function requireCompletionTime(): bool {
-    return TRUE;
+    return FALSE;
   }
 
   /**
@@ -294,6 +322,11 @@ class TxcImportQuizResultsCommands extends DrushCommands {
     return FALSE;
   }
 
+  /**
+   * Whether missing quiz entities should be auto-created during import.
+   */
+  protected bool $createMissingQuizzesFromOption = FALSE;
+
 
   /**
    * Import quiz results from CSV files.
@@ -305,8 +338,9 @@ class TxcImportQuizResultsCommands extends DrushCommands {
    * @option continue Resume the import process from the last processed record.
    * @option check-quizes Just check quizzes referenced in CSVs and log their admin links.
    * @option skip-report Only gather skip statistics without importing data.
+   * @option create-missing-quizzes Create placeholder quiz entities when referenced quizzes are missing.
    */
-  public function importQuizResults(array $options = ['no-update' => FALSE, 'force-update' => FALSE, 'continue' => FALSE, 'check-quizes' => FALSE, 'skip-report' => FALSE, 'clean-orphans-only' => FALSE]) {
+  public function importQuizResults(array $options = ['no-update' => FALSE, 'force-update' => FALSE, 'continue' => FALSE, 'check-quizes' => FALSE, 'skip-report' => FALSE, 'clean-orphans-only' => FALSE, 'create-missing-quizzes' => FALSE]) {
     $this->webinarOnly = FALSE;
     $this->allowWebinar = FALSE;
     return $this->executeQuizImport($options);
@@ -318,6 +352,7 @@ class TxcImportQuizResultsCommands extends DrushCommands {
   protected function executeQuizImport(array $options) {
     $this->consoleOutput = new ConsoleOutput();
     $output = $this->consoleOutput;
+    $this->createMissingQuizzesFromOption = !empty($options['create-missing-quizzes']);
 
     $this->overallProgressBar = NULL;
     $this->activeProgressBar = NULL;

@@ -2,7 +2,7 @@ name: 'TXC CSV Imports'
 type: module
 description: 'Custom module for importing profiles from CSV files.'
 package: Custom
-core_version_requirement: ^10
+core_version_requirement: ^10 || ^11
 dependencies:
   - drupal:profile
   - drupal:file

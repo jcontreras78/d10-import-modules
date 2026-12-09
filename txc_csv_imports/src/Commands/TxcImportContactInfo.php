@@ -42,8 +42,11 @@ class TxcImportContactInfo extends DrushCommands {
    * @option force-update If set, it will update every record, regardless if ther are changes or not..
    * @option continue Resume the import process from the last saved progress.
    * @option remove-extras remove incorrect made profiles.
+   * @option fix-caps Fix all-caps first/last names already imported in D10 and exit.
+   * @option force-address-update Force-update only the address field from all contact CSV files.
+   * @option start-percent Percentage of indexed addresses to skip before updating (default: 0).
    */
-  public function importContactInfo(array $options = ['no-update' => FALSE, 'continue' => FALSE, 'force-update' => FALSE, 'remove-extras' => FALSE]) {
+  public function importContactInfo(array $options = ['no-update' => FALSE, 'continue' => FALSE, 'force-update' => FALSE, 'remove-extras' => FALSE, 'fix-caps' => FALSE, 'force-address-update' => FALSE, 'start-percent' => NULL]) {
 
     $noUpdate = $options['no-update']; // Read the flag
     $forceUpdate = $options['force-update'];
@@ -54,6 +57,20 @@ class TxcImportContactInfo extends DrushCommands {
     $removeExtras = $options['remove-extras'];
     if ($removeExtras) {
       $this->removeExtraProfiles();
+      return;
+    }
+
+    if (!empty($options['fix-caps'])) {
+      $this->fixAllCapsContactNames();
+      return;
+    }
+
+    if (!empty($options['force-address-update'])) {
+      $startPercent = $options['start-percent'];
+      if ($startPercent === NULL || $startPercent === '') {
+        $startPercent = $this->io()->ask('Start address update at what percentage?', '0');
+      }
+      $this->forceAddressUpdate((float) $startPercent);
       return;
     }
 
@@ -135,6 +152,126 @@ class TxcImportContactInfo extends DrushCommands {
     $overallProgress->finish();
     $this->logger()->success("\nImport completed!");
     $this->displaySummary();
+  }
+
+  /**
+   * Re-imports only addresses from all contact-information CSV files.
+   */
+  protected function forceAddressUpdate(float $startPercent = 0): void {
+    $startPercent = max(0, min(100, $startPercent));
+    $directory = DRUPAL_ROOT . '/../D7_exports/contact-profiles';
+    $files = glob($directory . '/*.csv');
+    $updated = 0;
+    $unchanged = 0;
+    $skipped = 0;
+    $indexed = [];
+
+    $total_rows = 0;
+    foreach ($files as $file_path) {
+      $count_handle = fopen($file_path, 'r');
+      if ($count_handle) {
+        fgetcsv($count_handle, 0, ';', '"');
+        while (fgetcsv($count_handle, 0, ';', '"')) {
+          $total_rows++;
+        }
+        fclose($count_handle);
+      }
+    }
+    $progress = new ProgressBar($this->output(), $total_rows);
+    $progress->setFormat('Indexing address IDs [%bar%] %percent%% (%current%/%max%)');
+    $progress->start();
+
+    foreach ($files as $file_path) {
+      $handle = fopen($file_path, 'r');
+      if (!$handle) {
+        continue;
+      }
+      $header = fgetcsv($handle, 0, ';', '"');
+      while (($row = fgetcsv($handle, 0, ';', '"')) !== FALSE) {
+        $progress->advance();
+        if (count($header) !== count($row)) {
+          $skipped++;
+          continue;
+        }
+        $data = array_combine($header, $row);
+        $profile_id = trim((string) ($data['PID'] ?? ''));
+        if ($profile_id === '') {
+          $skipped++;
+          continue;
+        }
+
+        $address_line1 = trim((string) ($data['Address Line 1'] ?? ''));
+        $address_line2 = trim((string) ($data['Address Line 2'] ?? ''));
+        $city = trim((string) ($data['City'] ?? ''));
+        $state = trim((string) ($data['State'] ?? ''));
+        $zip = trim((string) ($data['Zip'] ?? ''));
+        $country = trim((string) ($data['Country'] ?? ''));
+        if (!$this->hasAddressData($address_line1, $address_line2, $city, $state, $zip, $country)) {
+          $skipped++;
+          continue;
+        }
+
+        $normalized_country = $this->normalizeAddressCountry($country, $address_line1, $address_line2, $city, $state, $zip);
+        $indexed[$profile_id] = [$address_line1, $address_line2, $city, $state, $zip, $normalized_country];
+      }
+      fclose($handle);
+    }
+    $progress->finish();
+    $this->output->writeln('');
+
+    $indexedIds = array_keys($indexed);
+    $startIndex = (int) floor(count($indexedIds) * ($startPercent / 100));
+    if ($startIndex > 0) {
+      $this->output->writeln(sprintf('Skipping the first %d of %d addresses (starting at %.2f%%).', $startIndex, count($indexedIds), $startPercent));
+      $indexedIds = array_slice($indexedIds, $startIndex);
+    }
+
+    $progress = new ProgressBar($this->output(), count($indexedIds));
+    $progress->setFormat('Updating addresses [%bar%] %percent%% (%current%/%max%)');
+    $progress->start();
+    foreach (array_chunk($indexedIds, 250) as $profile_ids) {
+      // Batch-load profiles, but compare and save each matched profile individually.
+      $profiles = \Drupal::entityTypeManager()->getStorage('profile')->loadMultiple($profile_ids);
+      foreach ($profile_ids as $profile_id) {
+        $progress->advance();
+        $address = $indexed[$profile_id];
+        [$address_line1, $address_line2, $city, $state, $zip, $normalized_country] = $address;
+        $profile = $profiles[$profile_id] ?? NULL;
+        if (!$profile || $profile->bundle() !== 'contact_information' || !$profile->hasField('address')) {
+          $skipped++;
+          continue;
+        }
+        $existing = $profile->get('address')->first();
+        if ($existing
+          && (string) ($existing->address_line1 ?? '') === $address_line1
+          && (string) ($existing->address_line2 ?? '') === $address_line2
+          && (string) ($existing->locality ?? '') === $city
+          && (string) ($existing->administrative_area ?? '') === $state
+          && (string) ($existing->postal_code ?? '') === $zip
+          && (string) ($existing->country_code ?? '') === $normalized_country) {
+          $unchanged++;
+          continue;
+        }
+
+        $original_changed = $profile->getChangedTime();
+        $profile->set('address', [
+          'address_line1' => $address_line1,
+          'address_line2' => $address_line2,
+          'locality' => $city,
+          'administrative_area' => $state,
+          'postal_code' => $zip,
+          'country_code' => $normalized_country,
+        ]);
+        // Preserve the original updated timestamp; this is a data cleanup only.
+        $profile->setChangedTime($original_changed);
+        $profile->save();
+        $updated++;
+      }
+    }
+    $progress->finish();
+    $this->output->writeln('');
+
+    $this->logger()->success(sprintf('Indexed %d IDs. Updated %d addresses. Unchanged %d. Skipped %d rows.', count($indexed), $updated, $unchanged, $skipped));
   }
 
   /**
@@ -270,8 +407,8 @@ class TxcImportContactInfo extends DrushCommands {
     $profile_id = $row['PID'] ?? '';
     $uid = $row['UID'] ?? '';
     $company_name = $row['company_name'] ?? '';
-    $first_name = $row['first_name'] ?? '';
-    $last_name = $row['last_name'] ?? '';
+    $first_name = $this->normalizeAllCapsName((string) ($row['first_name'] ?? ''));
+    $last_name = $this->normalizeAllCapsName((string) ($row['last_name'] ?? ''));
     $job_title = $row['Job Title'] ?? '';
     $suffix = $row['Suffix'] ?? '';
     $telephone = $row['Telephone'] ?? '';
@@ -329,13 +466,15 @@ class TxcImportContactInfo extends DrushCommands {
       if ($csvChanged !== NULL) {
         $profileChanged = (int) $profile->getChangedTime();
         if ($profileChanged > 0 && $profileChanged > $csvChanged) {
-          $reason = sprintf(
-            'Existing profile newer (%s) than CSV (%s)',
-            $this->formatTimestamp($profileChanged),
-            $this->formatTimestamp($csvChanged)
-          );
-          $this->skipRow($skippedLogPath, $profile_id, $uid, $reason, $row, $csvChanged, $profileChanged);
-          return;
+          if (!$this->addressValuesDiffer($profile, $address_line1, $address_line2, $city, $state, $zip, $country)) {
+            $reason = sprintf(
+              'Existing profile newer (%s) than CSV (%s)',
+              $this->formatTimestamp($profileChanged),
+              $this->formatTimestamp($csvChanged)
+            );
+            $this->skipRow($skippedLogPath, $profile_id, $uid, $reason, $row, $csvChanged, $profileChanged);
+            return;
+          }
         }
       }
       $changesDetected = false;
@@ -386,6 +525,9 @@ class TxcImportContactInfo extends DrushCommands {
             }
           }
         }
+      }
+      if (!$changesDetected && $this->addressValuesDiffer($profile, $address_line1, $address_line2, $city, $state, $zip, $country)) {
+        $changesDetected = true;
       }
 
       if (!$changesDetected) {
@@ -502,6 +644,7 @@ class TxcImportContactInfo extends DrushCommands {
     }
 
     // Set address field.
+    $country = $this->normalizeAddressCountry($country, $address_line1, $address_line2, $city, $state, $zip);
     $profile->set('address', [
       'address_line1' => $address_line1,
       'address_line2' => $address_line2,
@@ -522,6 +665,158 @@ class TxcImportContactInfo extends DrushCommands {
       $this->logger()->error("\033[31mFailed to save profile: " . $e->getMessage() . "\033[0m");
       $this->errorProfiles++;
     }
+  }
+
+  protected function addressValuesDiffer($profile, string $addressLine1, string $addressLine2, string $city, string $state, string $zip, string $country): bool {
+    if (!$profile->hasField('address')) {
+      return FALSE;
+    }
+
+    $country = $this->normalizeAddressCountry($country, $addressLine1, $addressLine2, $city, $state, $zip);
+    $existing = $profile->get('address')->first();
+    if (!$existing) {
+      return $this->hasAddressData($addressLine1, $addressLine2, $city, $state, $zip, $country);
+    }
+
+    $expected = [
+      'address_line1' => $addressLine1,
+      'address_line2' => $addressLine2,
+      'locality' => $city,
+      'administrative_area' => $state,
+      'postal_code' => $zip,
+      'country_code' => $country,
+    ];
+    foreach ($expected as $property => $value) {
+      if ((string) ($existing->{$property} ?? '') !== (string) $value) {
+        return TRUE;
+      }
+    }
+
+    return FALSE;
+  }
+
+  protected function normalizeAddressCountry(string $country, string $addressLine1, string $addressLine2, string $city, string $state, string $zip): string {
+    $country = strtoupper(trim($country));
+    if ($country !== '') {
+      return $country;
+    }
+    if (!$this->hasAddressData($addressLine1, $addressLine2, $city, $state, $zip, '')) {
+      return '';
+    }
+    if (preg_match('/^[A-Z]\\d[A-Z][ -]?\\d[A-Z]\\d$/i', trim($zip))) {
+      return 'CA';
+    }
+    return 'US';
+  }
+
+  protected function hasAddressData(string $addressLine1, string $addressLine2, string $city, string $state, string $zip, string $country): bool {
+    return trim($addressLine1 . $addressLine2 . $city . $state . $zip . $country) !== '';
+  }
+
+  protected function fixAllCapsContactNames(): void {
+    $storage = \Drupal::entityTypeManager()->getStorage('profile');
+    $ids = $this->getAllCapsContactProfileIds();
+
+    if (empty($ids)) {
+      $this->logger()->success('No all-caps contact profile names found.');
+      return;
+    }
+
+    $progress = new ProgressBar($this->output(), count($ids));
+    $progress->setFormat("Fixing all-caps names [%bar%] %percent%% (%current%/%max%)");
+    $progress->start();
+
+    $checked = 0;
+    $updated = 0;
+    foreach (array_chunk($ids, 250, TRUE) as $chunk) {
+      /** @var \Drupal\profile\Entity\Profile[] $profiles */
+      $profiles = $storage->loadMultiple($chunk);
+      foreach ($profiles as $profile) {
+        $checked++;
+        $original_changed = $profile->getChangedTime();
+        $changed = FALSE;
+        foreach (['field_first_name', 'field_last_name'] as $fieldName) {
+          if (!$profile->hasField($fieldName) || $profile->get($fieldName)->isEmpty()) {
+            continue;
+          }
+          $current = (string) $profile->get($fieldName)->value;
+          $normalized = $this->normalizeAllCapsName($current);
+          if ($normalized !== $current) {
+            $profile->set($fieldName, $normalized);
+            $changed = TRUE;
+          }
+        }
+        if ($changed) {
+          // Preserve the original updated timestamp; this is a data cleanup only.
+          $profile->setChangedTime($original_changed);
+          $profile->save();
+          $updated++;
+        }
+        $progress->advance();
+      }
+      $storage->resetCache($chunk);
+    }
+    $progress->finish();
+    $this->output()->writeln('');
+
+    $this->logger()->success(sprintf('Checked %d all-caps candidate contact profiles. Updated %d name profiles.', $checked, $updated));
+  }
+
+  protected function getAllCapsContactProfileIds(): array {
+    $database = \Drupal::database();
+    $ids = [];
+
+    foreach ([
+      'profile__field_first_name' => 'field_first_name_value',
+      'profile__field_last_name' => 'field_last_name_value',
+    ] as $table => $column) {
+      $query = $database->select($table, 'name_field');
+      $query->join('profile', 'profile', 'profile.profile_id = name_field.entity_id');
+      $query->fields('name_field', ['entity_id', $column]);
+      $query->condition('profile.type', 'contact_information');
+      $query->condition('name_field.deleted', 0);
+      $query->isNotNull("name_field.$column");
+
+      foreach ($query->execute() as $row) {
+        if ($this->isAllCapsName((string) $row->{$column})) {
+          $ids[(int) $row->entity_id] = (int) $row->entity_id;
+        }
+      }
+    }
+
+    ksort($ids);
+    return $ids;
+  }
+
+  protected function normalizeAllCapsName(string $value): string {
+    $trimmed = trim($value);
+    if ($trimmed === '' || !$this->isAllCapsName($trimmed)) {
+      return $value;
+    }
+
+    $converted = mb_convert_case(mb_strtolower($trimmed, 'UTF-8'), MB_CASE_TITLE, 'UTF-8');
+    $converted = preg_replace_callback("/([\\s'-])([\\p{L}])/u", static function (array $matches): string {
+      return $matches[1] . mb_strtoupper($matches[2], 'UTF-8');
+    }, $converted);
+
+    return $converted ?? $value;
+  }
+
+  protected function isAllCapsName(string $value): bool {
+    if (!preg_match('/\\p{L}/u', $value)) {
+      return FALSE;
+    }
+    if (mb_strlen($value, 'UTF-8') <= 2) {
+      return FALSE;
+    }
+
+    $lettersOnly = preg_replace('/[^\\p{L}]/u', '', $value);
+    if ($lettersOnly === NULL || mb_strlen($lettersOnly, 'UTF-8') <= 2) {
+      return FALSE;
+    }
+
+    return $lettersOnly === mb_strtoupper($lettersOnly, 'UTF-8')
+      && $lettersOnly !== mb_strtolower($lettersOnly, 'UTF-8');
   }
 
   // ✅ Function to display summary at the end.

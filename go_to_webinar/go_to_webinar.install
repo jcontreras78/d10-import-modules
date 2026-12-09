@@ -57,6 +57,11 @@ function go_to_webinar_schema() {
           'not null' => TRUE,
           'default' => '',
         ],
+        'source' => [
+          'type' => 'varchar',
+          'length' => 255,
+          'not null' => FALSE,
+        ],
         'minutes' => [
           'type' => 'int',
           'not null' => TRUE,
@@ -177,5 +182,240 @@ function go_to_webinar_schema() {
         'quiz_result' => ['quiz_result_id'],
       ],
     ],
+    'go_to_webinar_batch_log' => [
+      'description' => 'Stores activity logs for webinar attendance batches.',
+      'fields' => [
+        'id' => [
+          'type' => 'serial',
+          'unsigned' => TRUE,
+          'not null' => TRUE,
+        ],
+        'batch_id' => [
+          'type' => 'int',
+          'unsigned' => TRUE,
+          'not null' => TRUE,
+        ],
+        'uid' => [
+          'type' => 'int',
+          'unsigned' => TRUE,
+          'not null' => TRUE,
+          'default' => 0,
+        ],
+        'action' => [
+          'type' => 'varchar',
+          'length' => 64,
+          'not null' => TRUE,
+          'default' => '',
+        ],
+        'message' => [
+          'type' => 'text',
+          'size' => 'big',
+          'not null' => FALSE,
+        ],
+        'context' => [
+          'type' => 'text',
+          'size' => 'big',
+          'not null' => FALSE,
+        ],
+        'created' => [
+          'type' => 'int',
+          'not null' => TRUE,
+          'default' => 0,
+        ],
+      ],
+      'primary key' => ['id'],
+      'indexes' => [
+        'batch_id' => ['batch_id'],
+        'uid' => ['uid'],
+        'action' => ['action'],
+        'created' => ['created'],
+      ],
+    ],
   ];
 }
+
+/**
+ * Remove user accounts with UID above 340000.
+ */
+function go_to_webinar_update_9020(array &$sandbox): string {
+  $limit = 100;
+  if (!isset($sandbox['total'])) {
+    $sandbox['total'] = (int) \Drupal::entityQuery('user')
+      ->condition('uid', 340000, '>')
+      ->accessCheck(FALSE)
+      ->count()
+      ->execute();
+    $sandbox['processed'] = 0;
+    $sandbox['last_uid'] = 340000;
+  }
+
+  $uids = \Drupal::entityQuery('user')
+    ->condition('uid', 340000, '>')
+    ->condition('uid', $sandbox['last_uid'], '>')
+    ->accessCheck(FALSE)
+    ->sort('uid', 'ASC')
+    ->range(0, $limit)
+    ->execute();
+
+  if (empty($uids)) {
+    $sandbox['#finished'] = 1;
+    return t('Deleted @count users with UID above 340000.', ['@count' => $sandbox['processed']]);
+  }
+
+  $storage = \Drupal::entityTypeManager()->getStorage('user');
+  $users = $storage->loadMultiple($uids);
+  if ($users) {
+    $storage->delete($users);
+  }
+
+  $sandbox['processed'] += count($uids);
+  $sandbox['last_uid'] = max($uids);
+  $sandbox['#finished'] = $sandbox['total'] > 0 ? min(1, $sandbox['processed'] / $sandbox['total']) : 1;
+
+  return t('Deleting users with UID above 340000 (@done of @total)...', [
+    '@done' => $sandbox['processed'],
+    '@total' => $sandbox['total'],
+  ]);
+}
+
+/**
+ * Fix inactive user email/username patterns to new placeholder format.
+ */
+function go_to_webinar_update_9021(array &$sandbox): string {
+  $limit = 200;
+  if (!isset($sandbox['total'])) {
+    $query = \Drupal::entityQuery('user')
+      ->condition('mail', 'inactive-user-%@amail.com', 'LIKE')
+      ->accessCheck(FALSE)
+      ->count();
+    $sandbox['total'] = (int) $query->execute();
+    $sandbox['processed'] = 0;
+    $sandbox['last_uid'] = 0;
+  }
+
+  $uids = \Drupal::entityQuery('user')
+    ->condition('mail', 'inactive-user-%@amail.com', 'LIKE')
+    ->condition('uid', $sandbox['last_uid'], '>')
+    ->accessCheck(FALSE)
+    ->sort('uid', 'ASC')
+    ->range(0, $limit)
+    ->execute();
+
+  if (empty($uids)) {
+    $sandbox['#finished'] = 1;
+    return t('Updated @count inactive user email patterns.', ['@count' => $sandbox['processed']]);
+  }
+
+  $storage = \Drupal::entityTypeManager()->getStorage('user');
+  $users = $storage->loadMultiple($uids);
+  foreach ($users as $user) {
+    $mail = (string) $user->getEmail();
+    if ($mail === '') {
+      continue;
+    }
+    if (!preg_match('/^inactive-user-(\\d+)@amail\\.com$/', $mail, $matches)) {
+      continue;
+    }
+    $userId = $matches[1];
+    $updatedMail = "inactive-user+{$userId}@ronblank-placeholder.net";
+    if (!$updatedMail || $updatedMail === $mail) {
+      continue;
+    }
+    $user->setEmail($updatedMail);
+    $user->setUsername("inactive-user-{$userId}@ronblank-placeholder.net");
+    $user->save();
+    $sandbox['processed']++;
+    $sandbox['last_uid'] = max($sandbox['last_uid'], (int) $user->id());
+  }
+
+  $sandbox['#finished'] = $sandbox['total'] > 0 ? min(1, $sandbox['processed'] / $sandbox['total']) : 1;
+  return t('Updating inactive user email patterns (@done of @total)...', [
+    '@done' => $sandbox['processed'],
+    '@total' => $sandbox['total'],
+  ]);
+}
+
+/**
+ * Rename batch Webinar Key label to Webinar ID and backfill webinar ID.
+ */
+function go_to_webinar_update_9022(): string {
+  $bundle = \Drupal\go_to_webinar\Services\WebinarBatchStorage::BUNDLE;
+  $field = \Drupal\field\Entity\FieldConfig::loadByName('node', $bundle, 'field_webinar_key');
+  if ($field) {
+    $field->setLabel('Webinar ID');
+    $field->save();
+  }
+
+  // Ensure webinar ID is populated for batch nodes (copy from key if needed).
+  $storage = \Drupal::entityTypeManager()->getStorage('node');
+  $nids = $storage->getQuery()
+    ->condition('type', $bundle)
+    ->accessCheck(FALSE)
+    ->execute();
+  if (empty($nids)) {
+    return t('Updated batch webinar ID label; no batches to backfill.');
+  }
+  $nodes = $storage->loadMultiple($nids);
+  $updated = 0;
+  foreach ($nodes as $node) {
+    if (!$node->hasField('field_webinar_id')) {
+      continue;
+    }
+    if (!$node->get('field_webinar_id')->isEmpty()) {
+      continue;
+    }
+    $key = $node->hasField('field_webinar_key') ? (string) ($node->get('field_webinar_key')->value ?? '') : '';
+    if ($key === '') {
+      continue;
+    }
+    $node->set('field_webinar_id', $key);
+    $node->save();
+    $updated++;
+  }
+
+  return t('Updated batch webinar ID label and backfilled @count batches.', ['@count' => $updated]);
+}
+
+/**
+ * Rename batch Webinar Key label to Webinar ID and backfill webinar ID.
+ */
+function go_to_webinar_update_9023(): string {
+  $bundle = \Drupal\go_to_webinar\Services\WebinarBatchStorage::BUNDLE;
+  $field = \Drupal\field\Entity\FieldConfig::loadByName('node', $bundle, 'field_webinar_key');
+  if ($field) {
+    $field->setLabel('Webinar ID');
+    $field->save();
+  }
+
+  $storage = \Drupal::entityTypeManager()->getStorage('node');
+  $nids = $storage->getQuery()
+    ->condition('type', $bundle)
+    ->accessCheck(FALSE)
+    ->execute();
+  if (empty($nids)) {
+    return t('Updated batch webinar ID label; no batches to backfill.');
+  }
+  $nodes = $storage->loadMultiple($nids);
+  $updated = 0;
+  foreach ($nodes as $node) {
+    if (!$node->hasField('field_webinar_id')) {
+      continue;
+    }
+    if (!$node->get('field_webinar_id')->isEmpty()) {
+      continue;
+    }
+    $key = $node->hasField('field_webinar_key') ? (string) ($node->get('field_webinar_key')->value ?? '') : '';
+    if ($key === '') {
+      continue;
+    }
+    $node->set('field_webinar_id', $key);
+    $node->save();
+    $updated++;
+  }
+
+  return t('Updated batch webinar ID label and backfilled @count batches.', ['@count' => $updated]);
+}
+
+/**
+ * Re-apply batch Webinar ID label and backfill after prior updates ran.
+ */

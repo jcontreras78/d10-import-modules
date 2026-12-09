@@ -118,21 +118,21 @@ class BatchAttendeeCreateUserForm extends FormBase {
     ];
     try {
       $uid = $this->batchStorage->createUserForAttendee($this->attendeeId, $values);
+      if ($this->batchNode) {
+        $this->batchStorage->logBatchEvent((int) $this->batchNode->id(), 'attendee_create_user', sprintf('User [%d] created user %d for attendee %d.', (int) \Drupal::currentUser()->id(), (int) $uid, (int) $this->attendeeId), [
+          'attendee_id' => (int) $this->attendeeId,
+          'created_uid' => (int) $uid,
+        ]);
+      }
       $this->messenger()->addStatus($this->t('Created user @uid and linked to attendee.', ['@uid' => $uid]));
     }
     catch (\Exception $e) {
       $this->messenger()->addError($this->t('Unable to create user: @message', ['@message' => $e->getMessage()]));
     }
-    $form_state->setRedirect('go_to_webinar.manage_attendance_batch', ['webinar_id' => $this->getBatchIdentifier()]);
+    $form_state->setRedirect('go_to_webinar.manage_attendance_batch', ['batch' => $this->getBatchIdentifier()]);
   }
 
   protected function getBatchIdentifier(): string {
-    if ($this->batchNode && $this->batchNode->hasField('field_webinar_key')) {
-      $value = $this->batchNode->get('field_webinar_key')->value;
-      if (!empty($value)) {
-        return (string) $value;
-      }
-    }
     return (string) ($this->batchNode ? $this->batchNode->id() : $this->batchId);
   }
 

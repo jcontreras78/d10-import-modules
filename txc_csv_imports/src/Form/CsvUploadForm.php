@@ -244,8 +244,8 @@ public function submitForm(array &$form, FormStateInterface $form_state) {
     $profile_id = $row['PID'] ?? '';
     $uid = $row['UID'] ?? '';
     $company_name = $row['company_name'] ?? '';
-    $first_name = $row['first_name'] ?? '';
-    $last_name = $row['last_name'] ?? '';
+    $first_name = self::normalizeAllCapsName((string) ($row['first_name'] ?? ''));
+    $last_name = self::normalizeAllCapsName((string) ($row['last_name'] ?? ''));
     $job_title = $row['Job Title'] ?? '';
     $suffix = $row['Suffix'] ?? '';
     $telephone = $row['Telephone'] ?? '';
@@ -391,6 +391,7 @@ public function submitForm(array &$form, FormStateInterface $form_state) {
       );
   
       // Handle address field mapping.
+      $country = self::normalizeAddressCountry($country, $address_line1, $address_line2, $city, $state, $zip);
       $profile->set('address', [
         'address_line1' => $address_line1,
         'address_line2' => $address_line2,
@@ -425,6 +426,51 @@ public function submitForm(array &$form, FormStateInterface $form_state) {
       ]);
       $context['results']['errors']++;
     }
+  }
+
+  protected static function normalizeAddressCountry(string $country, string $addressLine1, string $addressLine2, string $city, string $state, string $zip): string {
+    $country = strtoupper(trim($country));
+    if ($country !== '') {
+      return $country;
+    }
+    if (trim($addressLine1 . $addressLine2 . $city . $state . $zip) === '') {
+      return '';
+    }
+    if (preg_match('/^[A-Z]\d[A-Z][ -]?\d[A-Z]\d$/i', trim($zip))) {
+      return 'CA';
+    }
+    return 'US';
+  }
+
+  protected static function normalizeAllCapsName(string $value): string {
+    $trimmed = trim($value);
+    if ($trimmed === '' || !self::isAllCapsName($trimmed)) {
+      return $value;
+    }
+
+    $converted = mb_convert_case(mb_strtolower($trimmed, 'UTF-8'), MB_CASE_TITLE, 'UTF-8');
+    $converted = preg_replace_callback("/([\\s'-])([\\p{L}])/u", static function (array $matches): string {
+      return $matches[1] . mb_strtoupper($matches[2], 'UTF-8');
+    }, $converted);
+
+    return $converted ?? $value;
+  }
+
+  protected static function isAllCapsName(string $value): bool {
+    if (!preg_match('/\\p{L}/u', $value)) {
+      return FALSE;
+    }
+    if (mb_strlen($value, 'UTF-8') <= 2) {
+      return FALSE;
+    }
+
+    $lettersOnly = preg_replace('/[^\\p{L}]/u', '', $value);
+    if ($lettersOnly === NULL || mb_strlen($lettersOnly, 'UTF-8') <= 2) {
+      return FALSE;
+    }
+
+    return $lettersOnly === mb_strtoupper($lettersOnly, 'UTF-8')
+      && $lettersOnly !== mb_strtolower($lettersOnly, 'UTF-8');
   }
 
 

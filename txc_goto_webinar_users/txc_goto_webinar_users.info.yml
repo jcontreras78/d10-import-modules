@@ -2,7 +2,7 @@ name: 'TXC GoTo Webinar Users'
 type: module
 description: 'Registers authenticated users for GoTo webinars during webform submissions.'
 package: 'TXC'
-core_version_requirement: '^10'
+core_version_requirement: '^10 || ^11'
 dependencies:
   - drupal:webform
   - profile:profile

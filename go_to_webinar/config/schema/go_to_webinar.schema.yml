@@ -32,3 +32,24 @@ go_to_webinar.settings:
     account_key:
       type: string
       label: 'Account key'
+    batch_import_cron_enabled:
+      type: boolean
+      label: 'Enable cron batch import processing'
+    batch_import_cron_limit:
+      type: integer
+      label: 'Cron batch import limit'
+    api_import_cron_enabled:
+      type: boolean
+      label: 'Enable API attendee import cron'
+    api_import_cron_limit:
+      type: integer
+      label: 'API attendee import cron limit'
+    api_import_min_age_hours:
+      type: integer
+      label: 'API attendee import minimum age (hours)'
+    api_import_lookback_hours:
+      type: integer
+      label: 'API attendee import lookback (hours)'
+    attendee_report_endpoint:
+      type: string
+      label: 'GoTo Webinar attendee report endpoint'

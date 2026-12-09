@@ -18,6 +18,10 @@ use Psr\Log\LoggerInterface;
  */
 class WebinarRegistrar {
 
+  protected const PLACEHOLDER_JOIN_LINKS = [
+    'https://www.gotowebinar.com/join-webinar-link-placeholder',
+  ];
+
   protected GoToWebinarService $goToWebinarService;
   protected EntityTypeManagerInterface $entityTypeManager;
   protected LoggerInterface $logger;
@@ -35,13 +39,18 @@ class WebinarRegistrar {
    */
   public function registerSubmission(WebformSubmissionInterface $submission, FormStateInterface $formState): array {
     // Skip if a join link is already present.
-    $existingJoinLink = $submission->getElementData('join_link');
-    if (is_string($existingJoinLink) && $existingJoinLink !== '') {
+    $existingJoinLink = $this->extractStoredJoinLink($submission->getElementData('join_link'));
+    if ($existingJoinLink !== NULL) {
       return ['join_link' => $existingJoinLink];
     }
 
     $webform = $submission->getWebform();
     $hasTargetElement = $webform && $webform->getElement('webinar_presentation_node_id');
+    $this->logger->debug('registerSubmission start for submission @sid (webform @webform_id). target_element_present=@present', [
+      '@sid' => $submission->id(),
+      '@webform_id' => $webform ? $webform->id() : 'unknown',
+      '@present' => $hasTargetElement ? 'yes' : 'no',
+    ]);
 
     $webinarNodeId = $this->extractWebinarNodeId($submission, $formState);
     if (!$webinarNodeId) {
@@ -85,17 +94,34 @@ class WebinarRegistrar {
   protected function extractWebinarNodeId(WebformSubmissionInterface $submission, FormStateInterface $formState): ?int {
     $data = $submission->getData();
     $rawReference = $this->findValueByKey($data, 'webinar_presentation_node_id');
+    $this->logger->debug('extractWebinarNodeId lookup from submission data for @sid returned @value', [
+      '@sid' => $submission->id(),
+      '@value' => is_scalar($rawReference) ? (string) $rawReference : json_encode($rawReference, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+    ]);
     if ($rawReference === NULL) {
-      $rawReference = $form_state->getValue('webinar_presentation_node_id');
+      $this->logger->debug('extractWebinarNodeId falling back to form state value for submission @sid.', [
+        '@sid' => $submission->id(),
+      ]);
+      $rawReference = $formState->getValue('webinar_presentation_node_id');
     }
 
     if (empty($rawReference)) {
+      $this->logger->debug('extractWebinarNodeId trying derived node ID for submission @sid.', [
+        '@sid' => $submission->id(),
+      ]);
       $rawReference = $this->deriveNodeIdFromSubmissionData($data);
       if (!$rawReference) {
         $sourceEntity = $submission->getSourceEntity();
         if ($sourceEntity instanceof NodeInterface) {
+          $this->logger->debug('extractWebinarNodeId using source entity node @nid for submission @sid.', [
+            '@nid' => $sourceEntity->id(),
+            '@sid' => $submission->id(),
+          ]);
           return (int) $sourceEntity->id();
         }
+        $this->logger->warning('extractWebinarNodeId failed to determine a webinar node ID for submission @sid.', [
+          '@sid' => $submission->id(),
+        ]);
         return NULL;
       }
     }
@@ -113,11 +139,17 @@ class WebinarRegistrar {
     }
 
     if (!is_scalar($rawReference)) {
+      $this->logger->warning('extractWebinarNodeId resolved non-scalar webinar reference for submission @sid.', [
+        '@sid' => $submission->id(),
+      ]);
       return NULL;
     }
 
     $rawReference = trim((string) $rawReference);
     if ($rawReference === '') {
+      $this->logger->warning('extractWebinarNodeId resolved empty webinar reference string for submission @sid.', [
+        '@sid' => $submission->id(),
+      ]);
       return NULL;
     }
 
@@ -181,10 +213,16 @@ class WebinarRegistrar {
     $node = $nodeStorage instanceof EntityStorageInterface ? $nodeStorage->load($nodeId) : NULL;
 
     if (!$node instanceof NodeInterface) {
+      $this->logger->error('resolveWebinarKey unable to load node @nid as webinar presentation.', [
+        '@nid' => $nodeId,
+      ]);
       throw new WebinarRegistrationException(sprintf('Unable to load webinar presentation node %d.', $nodeId));
     }
 
     if (!$node->hasField('field_webinar_key') || $node->get('field_webinar_key')->isEmpty()) {
+      $this->logger->error('resolveWebinarKey missing field_webinar_key on node @nid.', [
+        '@nid' => $nodeId,
+      ]);
       throw new WebinarRegistrationException(sprintf('Webinar presentation node %d is missing a GoTo webinar key.', $nodeId));
     }
 
@@ -192,6 +230,9 @@ class WebinarRegistrar {
     $webinarKey = trim((string) $webinarKey);
 
     if ($webinarKey === '') {
+      $this->logger->error('resolveWebinarKey found blank field_webinar_key on node @nid.', [
+        '@nid' => $nodeId,
+      ]);
       throw new WebinarRegistrationException(sprintf('Webinar presentation node %d has an empty GoTo webinar key.', $nodeId));
     }
 
@@ -206,11 +247,17 @@ class WebinarRegistrar {
   protected function buildRegistrantPayload(WebformSubmissionInterface $submission): array {
     $account = $submission->getOwner();
     if (!$account instanceof AccountInterface) {
+      $this->logger->error('buildRegistrantPayload failed: submission @sid has no authenticated owner.', [
+        '@sid' => $submission->id(),
+      ]);
       throw new WebinarRegistrationException('Only authenticated users can register for webinars.');
     }
 
     $profile = $this->loadContactProfile($account);
     if (!$profile instanceof ProfileInterface) {
+      $this->logger->error('buildRegistrantPayload failed: no contact_information profile for user @uid.', [
+        '@uid' => $account->id(),
+      ]);
       throw new WebinarRegistrationException(sprintf('No contact information profile found for user %d.', $account->id()));
     }
 
@@ -218,11 +265,17 @@ class WebinarRegistrar {
     $lastName = $this->getProfileFieldValue($profile, 'field_last_name');
 
     if ($firstName === '' || $lastName === '') {
+      $this->logger->error('buildRegistrantPayload failed: missing first/last name for user @uid.', [
+        '@uid' => $account->id(),
+      ]);
       throw new WebinarRegistrationException(sprintf('Contact profile for user %d is missing first or last name.', $account->id()));
     }
 
     $email = $this->resolveEmail($profile, $account);
     if ($email === '') {
+      $this->logger->error('buildRegistrantPayload failed: unable to resolve email for user @uid.', [
+        '@uid' => $account->id(),
+      ]);
       throw new WebinarRegistrationException(sprintf('Unable to determine email address for user %d.', $account->id()));
     }
 
@@ -230,6 +283,7 @@ class WebinarRegistrar {
       'firstName' => $firstName,
       'lastName' => $lastName,
       'email' => $email,
+      'source' => 'RB:' . $account->id(),
     ];
   }
 
@@ -347,6 +401,36 @@ class WebinarRegistrar {
     }
 
     return NULL;
+  }
+
+  /**
+   * Extracts a join link from already-stored submission element data.
+   */
+  protected function extractStoredJoinLink($storedValue): ?string {
+    if (is_string($storedValue)) {
+      $storedValue = trim($storedValue);
+      if ($storedValue === '' || $this->isPlaceholderJoinLink($storedValue)) {
+        return NULL;
+      }
+      return $storedValue;
+    }
+
+    if (is_array($storedValue) && !empty($storedValue['url']) && is_string($storedValue['url'])) {
+      $storedValue = trim($storedValue['url']);
+      if ($storedValue === '' || $this->isPlaceholderJoinLink($storedValue)) {
+        return NULL;
+      }
+      return $storedValue;
+    }
+
+    return NULL;
+  }
+
+  /**
+   * Determines whether a stored join link is just a placeholder value.
+   */
+  protected function isPlaceholderJoinLink(string $joinLink): bool {
+    return in_array(trim($joinLink), self::PLACEHOLDER_JOIN_LINKS, TRUE);
   }
 
 }

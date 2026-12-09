@@ -2,10 +2,13 @@
 
 namespace Drupal\go_to_webinar\Form;
 
+use Drupal\Core\Access\AccessResult;
+use Drupal\Core\Datetime\DrupalDateTime;
 use Drupal\Core\Entity\ContentEntityInterface;
+use Drupal\Core\Entity\Element\EntityAutocomplete;
 use Drupal\Core\Form\FormBase;
 use Drupal\Core\Form\FormStateInterface;
-use Drupal\Core\Datetime\DrupalDateTime;
+use Drupal\Core\Session\AccountInterface;
 use Drupal\go_to_webinar\Services\WebinarBatchStorage;
 use Drupal\node\NodeInterface;
 use Symfony\Component\DependencyInjection\ContainerInterface;
@@ -40,6 +43,73 @@ class BatchAttendeeEditForm extends FormBase {
     return 'go_to_webinar_batch_attendee_edit';
   }
 
+  /**
+   * Custom access callback for editing/adding attendees.
+   */
+  public static function access(AccountInterface $account, int $batch = NULL): AccessResult {
+    if ($batch === NULL || $batch === 0) {
+      return AccessResult::forbidden()->addCacheContexts(['user.roles']);
+    }
+    $roles = $account->getRoles();
+    if (in_array('administrator', $roles, TRUE) || in_array('staff', $roles, TRUE)) {
+      return AccessResult::allowed()->addCacheContexts(['user.roles']);
+    }
+    $batchNode = \Drupal::service('go_to_webinar.batch_storage')->loadBatch($batch);
+    if (!$batchNode || !$batchNode->hasField('field_batch_source')) {
+      return AccessResult::forbidden()->addCacheContexts(['user']);
+    }
+    $source = strtolower((string) $batchNode->get('field_batch_source')->value);
+    if ($source !== 'manual') {
+      return AccessResult::forbidden()->addCacheContexts(['user']);
+    }
+    $webinarId = (string) ($batchNode->get('field_webinar_id')->value ?? '');
+    if ($webinarId === '') {
+      return AccessResult::forbidden()->addCacheContexts(['user']);
+    }
+    $hasResult = static::hasQuizResultForWebinar($account->id(), $webinarId);
+    return AccessResult::allowedIf($hasResult)->addCacheContexts(['user']);
+  }
+
+  protected static function hasQuizResultForWebinar(int $uid, string $webinarId): bool {
+    if ($webinarId === '') {
+      return FALSE;
+    }
+    $bundleInfo = \Drupal::service('entity_type.bundle.info')->getBundleInfo('quiz_result');
+    $fieldManager = \Drupal::service('entity_field.manager');
+    $bundlesByField = [
+      'field_webinar_key' => [],
+      'field_webinar_id' => [],
+    ];
+    foreach (array_keys($bundleInfo) as $bundle) {
+      $defs = $fieldManager->getFieldDefinitions('quiz_result', $bundle);
+      if (isset($defs['field_webinar_key'])) {
+        $bundlesByField['field_webinar_key'][] = $bundle;
+      }
+      if (isset($defs['field_webinar_id'])) {
+        $bundlesByField['field_webinar_id'][] = $bundle;
+      }
+    }
+    $bundleKey = \Drupal::entityTypeManager()->getDefinition('quiz_result')->getKey('bundle');
+    foreach (['field_webinar_key', 'field_webinar_id'] as $fieldName) {
+      $bundles = $bundlesByField[$fieldName];
+      if (empty($bundles)) {
+        continue;
+      }
+      $query = \Drupal::entityQuery('quiz_result')
+        ->accessCheck(FALSE)
+        ->condition('uid', $uid)
+        ->condition($fieldName, $webinarId)
+        ->range(0, 1);
+      if ($bundleKey) {
+        $query->condition($bundleKey, $bundles, 'IN');
+      }
+      if ($query->execute()) {
+        return TRUE;
+      }
+    }
+    return FALSE;
+  }
+
   public function buildForm(array $form, FormStateInterface $form_state, int $batch = NULL, int $attendee = NULL) {
     $this->batchId = $batch;
     $this->attendeeId = $attendee;
@@ -56,6 +126,10 @@ class BatchAttendeeEditForm extends FormBase {
       $this->attendeeRecord = $this->buildEmptyAttendeeRecord();
       $this->attendeeRecord['status'] = 'pending';
     }
+
+    $firstNameDefault = $this->resolveFormValue($form_state, 'first_name', $this->attendeeRecord['first_name'] ?? '');
+    $lastNameDefault = $this->resolveFormValue($form_state, 'last_name', $this->attendeeRecord['last_name'] ?? '');
+    $emailDefault = $this->resolveFormValue($form_state, 'email', $this->attendeeRecord['email'] ?? '');
 
     $form['#title'] = $this->t('Edit attendee');
     $form['#prefix'] = '<div id="go-to-webinar-attendee-edit">';
@@ -85,42 +159,78 @@ class BatchAttendeeEditForm extends FormBase {
     //   ];
     // }
 
-    $userDefault = NULL;
-    if (!empty($this->attendeeRecord['user_uid'])) {
-      $userDefault = \Drupal::entityTypeManager()->getStorage('user')->load((int) $this->attendeeRecord['user_uid']);
-    }
-    if (empty($this->attendeeRecord['user_uid'])) {
+    $isStaff = $this->canApproveBatch();
+    if ($isStaff) {
+      $userDefault = NULL;
+      $selectedUid = (int) $form_state->getValue('user_reference');
+      if ($selectedUid > 0) {
+        $userDefault = \Drupal::entityTypeManager()->getStorage('user')->load($selectedUid);
+      }
+      elseif (!empty($this->attendeeRecord['user_uid'])) {
+        $userDefault = \Drupal::entityTypeManager()->getStorage('user')->load((int) $this->attendeeRecord['user_uid']);
+      }
       $form['user_reference'] = [
         '#type' => 'entity_autocomplete',
         '#title' => $this->t('Assign Drupal user'),
         '#target_type' => 'user',
+        '#selection_handler' => 'go_to_webinar',
         '#default_value' => $userDefault,
         '#description' => $this->t('Search for an existing user to associate with this attendee. Leave blank to auto-create during import.'),
         '#weight' => -101,
-        '#ajax' => [
-          'callback' => '::populateUserDefaults',
-          'event' => 'autocompleteclose',
-          'wrapper' => 'go-to-webinar-attendee-edit',
-        ],
+      '#ajax' => [
+        'callback' => '::populateUserDefaults',
+        'event' => 'autocompletechange',
+        'wrapper' => 'go-to-webinar-attendee-edit',
+      ],
+    ];
+    }
+
+    if (!$isStaff) {
+      $form['first_name'] = [
+        '#type' => 'textfield',
+        '#title' => $this->t('First name'),
+        '#default_value' => $firstNameDefault,
+        '#required' => TRUE,
       ];
+      $form['last_name'] = [
+        '#type' => 'textfield',
+        '#title' => $this->t('Last name'),
+        '#default_value' => $lastNameDefault,
+        '#required' => TRUE,
+      ];
+      $form['email'] = [
+        '#type' => 'email',
+        '#title' => $this->t('Email'),
+        '#default_value' => $emailDefault,
+        '#required' => TRUE,
+      ];
+      $form['actions'] = [
+        '#type' => 'container',
+        '#attributes' => ['class' => ['go-to-webinar-attendee-actions']],
+      ];
+      $form['actions']['submit'] = [
+        '#type' => 'submit',
+        '#value' => $this->t('Save attendee'),
+      ];
+      return $form;
     }
 
     $form['first_name'] = [
       '#type' => 'textfield',
       '#title' => $this->t('First name'),
-      '#default_value' => $this->attendeeRecord['first_name'] ?? '',
+      '#default_value' => $firstNameDefault,
       '#required' => TRUE,
     ];
     $form['last_name'] = [
       '#type' => 'textfield',
       '#title' => $this->t('Last name'),
-      '#default_value' => $this->attendeeRecord['last_name'] ?? '',
+      '#default_value' => $lastNameDefault,
       '#required' => TRUE,
     ];
     $form['email'] = [
       '#type' => 'email',
       '#title' => $this->t('Email'),
-      '#default_value' => $this->attendeeRecord['email'] ?? '',
+      '#default_value' => $emailDefault,
       '#required' => TRUE,
     ];
     $form['minutes'] = [
@@ -165,18 +275,18 @@ class BatchAttendeeEditForm extends FormBase {
       '#title' => $this->t('Unsubscribed'),
       '#default_value' => !empty($this->attendeeRecord['unsubscribed']),
     ];
-    $form['status'] = [
-      '#type' => 'select',
-      '#title' => $this->t('Status'),
-      '#options' => [
-        'pending' => $this->t('Pending'),
-        'ready' => $this->t('Ready'),
-        'skipped' => $this->t('Skipped'),
-        'imported' => $this->t('Imported'),
-        'error' => $this->t('Error'),
-      ],
-      '#default_value' => $this->attendeeRecord['status'] ?? 'pending',
-    ];
+    // $form['status'] = [
+    //   '#type' => 'select',
+    //   '#title' => $this->t('Status'),
+    //   '#options' => [
+    //     'pending' => $this->t('Pending'),
+    //     'ready' => $this->t('Ready'),
+    //     'skipped' => $this->t('Skipped'),
+    //     'imported' => $this->t('Imported'),
+    //     'error' => $this->t('Error'),
+    //   ],
+    //   '#default_value' => $this->attendeeRecord['status'] ?? 'pending',
+    // ];
     $form['poll_data'] = [
       '#type' => 'textarea',
       '#title' => $this->t('Poll responses (JSON array of question/answer pairs)'),
@@ -219,7 +329,7 @@ class BatchAttendeeEditForm extends FormBase {
         '#submit' => ['::submitUpdateQuizResult'],
       ];
     }
-    if (!$this->isNewAttendee) {
+    if (!$this->isNewAttendee && empty($this->attendeeRecord['quiz_result_id'])) {
       $form['actions']['delete'] = [
         '#type' => 'submit',
         '#value' => $this->t('Delete attendee'),
@@ -231,10 +341,30 @@ class BatchAttendeeEditForm extends FormBase {
     return $form;
   }
 
+  protected function canApproveBatch(): bool {
+    $roles = $this->currentUser()->getRoles();
+    return in_array('administrator', $roles, TRUE) || in_array('staff', $roles, TRUE);
+  }
+
   public function submitForm(array &$form, FormStateInterface $form_state) {
     $record = $this->persistFormValues($form_state);
+    if ($this->isNewAttendee && $this->batchNode) {
+      $userId = (int) ($record['user_uid'] ?? 0);
+      $this->batchStorage->logBatchEvent((int) $this->batchNode->id(), 'attendee_added', sprintf('User [%d] added new attendee %d to batch.', (int) \Drupal::currentUser()->id(), (int) $record['id']), [
+        'attendee_id' => (int) $record['id'],
+        'attendee_user_uid' => $userId ?: NULL,
+        'attendee_email' => $record['email'] ?? '',
+      ]);
+    }
+    elseif ($this->batchNode) {
+      $this->batchStorage->logBatchEvent((int) $this->batchNode->id(), 'attendee_updated', sprintf('User [%d] updated attendee %d.', (int) \Drupal::currentUser()->id(), (int) $record['id']), [
+        'attendee_id' => (int) $record['id'],
+        'attendee_user_uid' => (int) ($record['user_uid'] ?? 0) ?: NULL,
+        'attendee_email' => $record['email'] ?? '',
+      ]);
+    }
     $this->messenger()->addStatus($this->t('Attendee @id updated.', ['@id' => $record['id']]));
-    $form_state->setRedirect('go_to_webinar.manage_attendance_batch', ['webinar_id' => $this->batchIdentifierValue()]);
+    $form_state->setRedirect('go_to_webinar.manage_attendance_batch', ['batch' => $this->batchIdentifierValue()]);
   }
 
   /**
@@ -251,6 +381,10 @@ class BatchAttendeeEditForm extends FormBase {
             '@id' => $record['id'],
             '@result' => $summary['result_id'],
           ]));
+          $this->batchStorage->logBatchEvent((int) $this->batchNode->id(), 'attendee_quiz_refreshed', sprintf('User [%d] refreshed quiz result for attendee %d.', (int) \Drupal::currentUser()->id(), (int) $record['id']), [
+            'attendee_id' => (int) $record['id'],
+            'quiz_result_id' => (int) $summary['result_id'],
+          ]);
         }
         else {
           $this->messenger()->addWarning($this->t('Attendee @id saved, but quiz result could not be recreated.', ['@id' => $record['id']]));
@@ -260,7 +394,7 @@ class BatchAttendeeEditForm extends FormBase {
         $this->messenger()->addError($this->t('Failed to update quiz result: @message', ['@message' => $e->getMessage()]));
       }
     }
-    $form_state->setRedirect('go_to_webinar.manage_attendance_batch', ['webinar_id' => $this->batchIdentifierValue()]);
+    $form_state->setRedirect('go_to_webinar.manage_attendance_batch', ['batch' => $this->batchIdentifierValue()]);
   }
 
   /**
@@ -268,10 +402,15 @@ class BatchAttendeeEditForm extends FormBase {
    */
   public function deleteAttendee(array &$form, FormStateInterface $form_state) {
     if ($this->attendeeId) {
+      if ($this->batchNode) {
+        $this->batchStorage->logBatchEvent((int) $this->batchNode->id(), 'attendee_deleted', sprintf('User [%d] deleted attendee %d.', (int) \Drupal::currentUser()->id(), (int) $this->attendeeId), [
+          'attendee_id' => (int) $this->attendeeId,
+        ]);
+      }
       $this->batchStorage->deleteAttendeeRecord($this->attendeeId);
       $this->messenger()->addStatus($this->t('Attendee deleted.'));
     }
-    $form_state->setRedirect('go_to_webinar.manage_attendance_batch', ['webinar_id' => $this->batchIdentifierValue()]);
+    $form_state->setRedirect('go_to_webinar.manage_attendance_batch', ['batch' => $this->batchIdentifierValue()]);
   }
 
   private function datetimeDefault(?int $timestamp): ?DrupalDateTime {
@@ -356,10 +495,16 @@ class BatchAttendeeEditForm extends FormBase {
    * AJAX callback to populate attendee defaults from selected user.
    */
   public function populateUserDefaults(array &$form, FormStateInterface $form_state) {
-    $uid = (int) $form_state->getValue('user_reference');
+    $userReferenceElement = $form['user_reference'] ?? [];
+    $uid = $this->resolveEntityAutocompleteId($form_state->getValue('user_reference'), $form_state, $userReferenceElement);
     if ($uid) {
+      $form_state->setValue('user_reference', $uid);
       $user = \Drupal::entityTypeManager()->getStorage('user')->load($uid);
       if ($user) {
+        $form_state->setValueForElement($form['user_reference'], ['target_id' => $uid]);
+        if (isset($form['user_reference'])) {
+          $form['user_reference']['#default_value'] = $user;
+        }
         $first = '';
         $last = '';
         if ($user->hasField('field_first_name') && !$user->get('field_first_name')->isEmpty()) {
@@ -399,19 +544,80 @@ class BatchAttendeeEditForm extends FormBase {
           'last_name' => $last,
           'email' => $user->getEmail() ?? '',
         ];
+        // Minutes default is handled on initial form build for non-staff.
         foreach ($defaults as $key => $value) {
-          $current = $form_state->getValue($key);
-          if ($value !== '' && ($current === NULL || $current === '')) {
-            $form_state->setValue($key, $value);
-            if (isset($form[$key])) {
-              $form[$key]['#value'] = $value;
-            }
+          if ($value === '') {
+            continue;
+          }
+          $form_state->setValue($key, $value);
+          if (isset($form[$key])) {
+            $form_state->setValueForElement($form[$key], $value);
+            $form[$key]['#value'] = $value;
           }
         }
         $form_state->setRebuild(TRUE);
       }
     }
     return $form;
+  }
+
+  private function resolveEntityAutocompleteId($value, FormStateInterface $form_state, array $element): int {
+    $uid = $this->extractAutocompleteTargetIdFromInput($form_state, $element);
+    if ($uid === NULL) {
+      $uid = $this->extractAutocompleteEntityId($value);
+    }
+    return (int) $uid;
+  }
+
+  private function extractAutocompleteEntityId($value): ?int {
+    if (is_array($value)) {
+      $value = $value['target_id'] ?? NULL;
+    }
+    if ($value === NULL) {
+      return NULL;
+    }
+    if (is_int($value)) {
+      return $value;
+    }
+    $value = (string) $value;
+    if ($value === '') {
+      return NULL;
+    }
+    if (ctype_digit($value)) {
+      return (int) $value;
+    }
+    $match = EntityAutocomplete::extractEntityIdFromAutocompleteInput($value);
+    if ($match !== NULL && ctype_digit($match)) {
+      return (int) $match;
+    }
+    return NULL;
+  }
+
+  private function extractAutocompleteTargetIdFromInput(FormStateInterface $form_state, array $element): ?int {
+    $name = $element['#name'] ?? implode('_', $element['#parents'] ?? []);
+    if ($name === '') {
+      return NULL;
+    }
+    $input = $form_state->getUserInput();
+    $targetId = $input[$name . '_target_id'] ?? NULL;
+    if ($targetId === NULL && isset($input[$name]) && is_array($input[$name])) {
+      $targetId = $input[$name]['target_id'] ?? NULL;
+    }
+    if ($targetId === NULL && isset($input[$name]) && is_scalar($input[$name])) {
+      return $this->extractAutocompleteEntityId((string) $input[$name]);
+    }
+    if ($targetId === NULL) {
+      return NULL;
+    }
+    if (is_array($targetId)) {
+      $targetId = reset($targetId);
+    }
+    $targetId = (string) $targetId;
+    return $targetId === '' ? NULL : (ctype_digit($targetId) ? (int) $targetId : NULL);
+  }
+
+  private function resolveFormValue(FormStateInterface $form_state, string $key, $default = NULL) {
+    return $form_state->hasValue($key) ? $form_state->getValue($key) : $default;
   }
 
   protected function persistFormValues(FormStateInterface $form_state): array {
@@ -424,34 +630,232 @@ class BatchAttendeeEditForm extends FormBase {
   }
 
   protected function buildAttendeePayload(FormStateInterface $form_state): array {
+    $userDefaults = $this->resolveUserDefaults($form_state);
+    $record = $this->attendeeRecord ?? $this->buildEmptyAttendeeRecord();
+    $minutesFallback = (int) ($record['minutes'] ?? 0);
+    if (!$this->canApproveBatch() && !$form_state->hasValue('minutes')) {
+      $webinarId = (string) ($this->batchNode?->get('field_webinar_id')->value ?? '');
+      if ($webinarId !== '') {
+        $minutes = $this->findQuizResultMinutes((int) $this->currentUser()->id(), [$webinarId]);
+        if ($minutes !== NULL) {
+          $minutesFallback = (int) $minutes;
+        }
+      }
+    }
     $payload = [
-      'first_name' => trim((string) $form_state->getValue('first_name')),
-      'last_name' => trim((string) $form_state->getValue('last_name')),
-      'email' => strtolower(trim((string) $form_state->getValue('email'))),
-      'minutes' => (int) $form_state->getValue('minutes'),
-      'registration_time' => $this->timestampValue($form_state->getValue('registration_time')),
-      'time_start' => $this->timestampValue($form_state->getValue('time_start')),
-      'time_end' => $this->timestampValue($form_state->getValue('time_end')),
-      'raw_join_leave' => $form_state->getValue('raw_join_leave'),
-      'interest_rating' => $form_state->getValue('interest_rating'),
-      'attended' => (bool) $form_state->getValue('attended'),
-      'unsubscribed' => (bool) $form_state->getValue('unsubscribed'),
-      'status' => $form_state->getValue('status'),
-      'poll_data' => $this->normalizePollJsonField($form_state->getValue('poll_data')),
-      'webinar_questions' => $this->normalizeJsonField($form_state->getValue('webinar_questions')),
-      'webinar_answers' => $this->normalizeJsonField($form_state->getValue('webinar_answers')),
-      'survey_questions' => $this->normalizeJsonField($form_state->getValue('survey_questions')),
-      'survey_answers' => $this->normalizeJsonField($form_state->getValue('survey_answers')),
-      'poll_questions' => $this->attendeeRecord['poll_questions'] ?? NULL,
-      'poll_answers' => $this->attendeeRecord['poll_answers'] ?? NULL,
-      'user_uid' => $this->attendeeRecord['user_uid'] ?? NULL,
-      'role' => $this->attendeeRecord['role'] ?? '',
+      'first_name' => $userDefaults['first_name'] !== '' ? $userDefaults['first_name'] : ($record['first_name'] ?? ''),
+      'last_name' => $userDefaults['last_name'] !== '' ? $userDefaults['last_name'] : ($record['last_name'] ?? ''),
+      'email' => $userDefaults['email'] !== '' ? $userDefaults['email'] : ($record['email'] ?? ''),
+      'minutes' => $form_state->hasValue('minutes') ? (int) $form_state->getValue('minutes') : $minutesFallback,
+      'registration_time' => $form_state->hasValue('registration_time')
+        ? $this->timestampValue($form_state->getValue('registration_time'))
+        : ($record['registration_time'] ?? NULL),
+      'time_start' => $form_state->hasValue('time_start')
+        ? $this->timestampValue($form_state->getValue('time_start'))
+        : ($record['time_start'] ?? NULL),
+      'time_end' => $form_state->hasValue('time_end')
+        ? $this->timestampValue($form_state->getValue('time_end'))
+        : ($record['time_end'] ?? NULL),
+      'raw_join_leave' => $form_state->hasValue('raw_join_leave')
+        ? $form_state->getValue('raw_join_leave')
+        : ($record['raw_join_leave'] ?? ''),
+      'interest_rating' => $form_state->hasValue('interest_rating')
+        ? $form_state->getValue('interest_rating')
+        : ($record['interest_rating'] ?? ''),
+      'attended' => $form_state->hasValue('attended')
+        ? (bool) $form_state->getValue('attended')
+        : (bool) ($record['attended'] ?? 0),
+      'unsubscribed' => $form_state->hasValue('unsubscribed')
+        ? (bool) $form_state->getValue('unsubscribed')
+        : (bool) ($record['unsubscribed'] ?? 0),
+      'status' => $form_state->hasValue('status')
+        ? $form_state->getValue('status')
+        : ($record['status'] ?? 'pending'),
+      'poll_data' => $form_state->hasValue('poll_data')
+        ? $this->normalizePollJsonField($form_state->getValue('poll_data'))
+        : ($record['poll_data'] ?? NULL),
+      'webinar_questions' => $form_state->hasValue('webinar_questions')
+        ? $this->normalizeJsonField($form_state->getValue('webinar_questions'))
+        : ($record['webinar_questions'] ?? NULL),
+      'webinar_answers' => $form_state->hasValue('webinar_answers')
+        ? $this->normalizeJsonField($form_state->getValue('webinar_answers'))
+        : ($record['webinar_answers'] ?? NULL),
+      'survey_questions' => $form_state->hasValue('survey_questions')
+        ? $this->normalizeJsonField($form_state->getValue('survey_questions'))
+        : ($record['survey_questions'] ?? NULL),
+      'survey_answers' => $form_state->hasValue('survey_answers')
+        ? $this->normalizeJsonField($form_state->getValue('survey_answers'))
+        : ($record['survey_answers'] ?? NULL),
+      'poll_questions' => $record['poll_questions'] ?? NULL,
+      'poll_answers' => $record['poll_answers'] ?? NULL,
+      'user_uid' => $record['user_uid'] ?? NULL,
+      'role' => $record['role'] ?? '',
     ];
     if ($form_state->hasValue('user_reference')) {
       $uid = (int) $form_state->getValue('user_reference');
       $payload['user_uid'] = $uid ?: NULL;
     }
     return $payload;
+  }
+
+  protected function findQuizResultMinutes(int $uid, array $identifiers): ?int {
+    $connection = \Drupal::database();
+    $schema = $connection->schema();
+    $fieldTables = [
+      'field_webinar_key' => 'quiz__field_webinar_key',
+      'field_webinar_id' => 'quiz__field_webinar_id',
+    ];
+
+    foreach ($identifiers as $identifier) {
+      foreach ($fieldTables as $fieldName => $table) {
+        if (!$schema->tableExists($table)) {
+          continue;
+        }
+        $fieldColumn = $fieldName === 'field_webinar_key'
+          ? 'field_webinar_key_value'
+          : 'field_webinar_id_value';
+        $query = $connection->select('quiz_result', 'qr');
+        $query->innerJoin($table, 'fq', 'fq.entity_id = qr.result_id AND fq.deleted = 0');
+        $query->fields('qr', ['score'])
+          ->condition('qr.uid', $uid)
+          ->condition('fq.' . $fieldColumn, $identifier)
+          ->orderBy('qr.result_id', 'DESC')
+          ->range(0, 1);
+        $value = $query->execute()->fetchField();
+        if ($value !== FALSE && $value !== NULL && $value !== '') {
+          return (int) $value;
+        }
+      }
+    }
+
+    $bundleInfo = \Drupal::service('entity_type.bundle.info')->getBundleInfo('quiz_result');
+    if (empty($bundleInfo)) {
+      return NULL;
+    }
+    $fieldManager = \Drupal::service('entity_field.manager');
+    $bundlesByField = [
+      'field_webinar_key' => [],
+      'field_webinar_id' => [],
+    ];
+    foreach (array_keys($bundleInfo) as $bundle) {
+      $defs = $fieldManager->getFieldDefinitions('quiz_result', $bundle);
+      if (isset($defs['field_webinar_key'])) {
+        $bundlesByField['field_webinar_key'][] = $bundle;
+      }
+      if (isset($defs['field_webinar_id'])) {
+        $bundlesByField['field_webinar_id'][] = $bundle;
+      }
+    }
+
+    $storage = \Drupal::entityTypeManager()->getStorage('quiz_result');
+    $bundleKey = \Drupal::entityTypeManager()->getDefinition('quiz_result')->getKey('bundle');
+
+    foreach ($identifiers as $identifier) {
+      foreach (['field_webinar_key', 'field_webinar_id'] as $fieldName) {
+        $bundles = $bundlesByField[$fieldName];
+        if (empty($bundles)) {
+          continue;
+        }
+        $query = \Drupal::entityQuery('quiz_result')
+          ->accessCheck(FALSE)
+          ->condition('uid', $uid)
+          ->condition($fieldName, $identifier)
+          ->range(0, 1)
+          ->sort('result_id', 'DESC');
+        if ($bundleKey) {
+          $query->condition($bundleKey, $bundles, 'IN');
+        }
+        $ids = $query->execute();
+        if (!empty($ids)) {
+          $result = $storage->load(reset($ids));
+          if ($result && $result->hasField('score')) {
+            $value = $result->get('score')->value;
+            if ($value !== NULL && $value !== '') {
+              return (int) $value;
+            }
+          }
+        }
+      }
+    }
+
+    return NULL;
+  }
+
+  protected function findQuizResultInterestLevel(int $uid, array $identifiers): ?int {
+    $connection = \Drupal::database();
+    $schema = $connection->schema();
+    if (!$schema->tableExists('quiz__field_interest_level')) {
+      return NULL;
+    }
+
+    $fieldTables = [
+      'field_webinar_key' => 'quiz__field_webinar_key',
+      'field_webinar_id' => 'quiz__field_webinar_id',
+    ];
+
+    foreach ($identifiers as $identifier) {
+      foreach ($fieldTables as $fieldName => $table) {
+        if (!$schema->tableExists($table)) {
+          continue;
+        }
+        $fieldColumn = $fieldName === 'field_webinar_key'
+          ? 'field_webinar_key_value'
+          : 'field_webinar_id_value';
+        $query = $connection->select('quiz_result', 'qr');
+        $query->innerJoin('quiz__field_interest_level', 'fi', 'fi.entity_id = qr.result_id AND fi.deleted = 0');
+        $query->innerJoin($table, 'fw', 'fw.entity_id = qr.result_id AND fw.deleted = 0');
+        $query->fields('fi', ['field_interest_level_value'])
+          ->condition('qr.uid', $uid)
+          ->condition('fw.' . $fieldColumn, $identifier)
+          ->orderBy('qr.result_id', 'DESC')
+          ->range(0, 1);
+        $value = $query->execute()->fetchField();
+        if ($value !== FALSE && $value !== NULL && $value !== '') {
+          return (int) $value;
+        }
+      }
+    }
+
+    return NULL;
+  }
+
+  protected function resolveUserDefaults(FormStateInterface $form_state): array {
+    $first = trim((string) $form_state->getValue('first_name'));
+    $last = trim((string) $form_state->getValue('last_name'));
+    $email = strtolower(trim((string) $form_state->getValue('email')));
+
+    if ($first !== '' && $last !== '' && $email !== '') {
+      return [
+        'first_name' => $first,
+        'last_name' => $last,
+        'email' => $email,
+      ];
+    }
+
+    $uid = (int) $form_state->getValue('user_reference');
+    if ($uid > 0) {
+      $user = \Drupal::entityTypeManager()->getStorage('user')->load($uid);
+      if ($user) {
+        $name = function_exists('go_to_webinar_get_user_name_parts')
+          ? go_to_webinar_get_user_name_parts($user)
+          : ['first' => '', 'last' => ''];
+        if ($first === '' && !empty($name['first'])) {
+          $first = $name['first'];
+        }
+        if ($last === '' && !empty($name['last'])) {
+          $last = $name['last'];
+        }
+        if ($email === '' && $user->getEmail()) {
+          $email = strtolower($user->getEmail());
+        }
+      }
+    }
+
+    return [
+      'first_name' => $first,
+      'last_name' => $last,
+      'email' => $email,
+    ];
   }
 
   private function buildEmptyAttendeeRecord(): array {
@@ -483,12 +887,6 @@ class BatchAttendeeEditForm extends FormBase {
   }
 
   protected function batchIdentifierValue(): string {
-    if ($this->batchNode && $this->batchNode->hasField('field_webinar_key')) {
-      $value = $this->batchNode->get('field_webinar_key')->value;
-      if (!empty($value)) {
-        return (string) $value;
-      }
-    }
     return (string) ($this->batchNode ? $this->batchNode->id() : $this->batchId);
   }
 

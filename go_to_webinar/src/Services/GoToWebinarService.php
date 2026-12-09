@@ -3,8 +3,11 @@
 namespace Drupal\go_to_webinar\Services;
 
 use Drupal\Core\Config\ConfigFactoryInterface;
+use Drupal\Core\Config\ConfigBase;
+use Drupal\Core\Config\EditableConfig;
 use GuzzleHttp\ClientInterface;
 use GuzzleHttp\Exception\RequestException;
+use Psr\Http\Message\ResponseInterface;
 use Psr\Log\LoggerInterface;
 
 class GoToWebinarService {
@@ -27,16 +30,24 @@ class GoToWebinarService {
     $organizer = $organizerKey ?? $this->getOrganizerKey();
 
     if (empty($token) || empty($organizer)) {
+      $this->logger->error('GoTo webinar request aborted: missing credentials (token_present=@token, organizer_present=@organizer).', [
+        '@token' => empty($token) ? 'no' : 'yes',
+        '@organizer' => empty($organizer) ? 'no' : 'yes',
+      ]);
       throw new \RuntimeException('GoTo Webinar credentials are not configured.');
     }
 
     try {
-      $response = $this->httpClient->request('GET', sprintf('https://api.getgo.com/G2W/rest/v2/organizers/%s/webinars', $organizer), [
-        'headers' => [
-          'Authorization' => 'Bearer ' . $token,
-          'Accept' => 'application/json',
+      $response = $this->requestWithTokenRefreshRetry(
+        'GET',
+        sprintf('https://api.getgo.com/G2W/rest/v2/organizers/%s/webinars', $organizer),
+        [
+          'headers' => [
+            'Accept' => 'application/json',
+          ],
         ],
-      ]);
+        $accessToken
+      );
 
       $data = json_decode($response->getBody()->getContents(), TRUE);
       return $data ?? [];
@@ -82,15 +93,19 @@ class GoToWebinarService {
     ]);
 
     try {
-      $response = $this->httpClient->request('POST', $endpoint, [
-        'headers' => [
-          'Authorization' => 'Bearer ' . $token,
-          'Accept' => 'application/json',
-          'Content-Type' => 'application/json',
+      $response = $this->requestWithTokenRefreshRetry(
+        'POST',
+        $endpoint,
+        [
+          'headers' => [
+            'Accept' => 'application/json',
+            'Content-Type' => 'application/json',
+          ],
+          'json' => $payload,
+          'timeout' => 30,
         ],
-        'json' => $payload,
-        'timeout' => 30,
-      ]);
+        $accessToken
+      );
 
       $data = json_decode((string) $response->getBody(), TRUE) ?? [];
 
@@ -111,6 +126,7 @@ class GoToWebinarService {
           '@status' => $verification['status'] ?? 'unknown',
           '@start' => $verification['times'][0]['startTime'] ?? 'n/a',
         ]);
+        $data['_verification'] = $verification;
       }
       else {
         $this->logger->warning('Unable to verify GoTo webinar @key immediately after creation for organizer @organizer.', [
@@ -132,6 +148,62 @@ class GoToWebinarService {
     }
   }
 
+  /**
+   * Download the attendee report for a webinar as CSV text.
+   *
+   * The endpoint may be overridden via go_to_webinar.settings:attendee_report_endpoint.
+   * Use {organizerKey} and {webinarKey} placeholders in the endpoint template.
+   */
+  public function fetchAttendeeReportCsv(string $webinarKey, ?string $accessToken = NULL, ?string $organizerKey = NULL): string {
+    $token = $accessToken ?? $this->getAccessToken();
+    $organizer = $organizerKey ?? $this->getOrganizerKey();
+
+    if (empty($token) || empty($organizer)) {
+      throw new \RuntimeException('GoTo Webinar credentials are not configured.');
+    }
+
+    $endpointTemplate = (string) ($this->configFactory->get('go_to_webinar.settings')->get('attendee_report_endpoint') ?? '');
+    if ($endpointTemplate === '') {
+      $endpointTemplate = 'https://api.getgo.com/G2W/rest/v2/organizers/{organizerKey}/webinars/{webinarKey}/attendees';
+    }
+    $endpoint = strtr($endpointTemplate, [
+      '{organizerKey}' => $organizer,
+      '{webinarKey}' => $webinarKey,
+    ]);
+
+    try {
+      $response = $this->requestWithTokenRefreshRetry(
+        'GET',
+        $endpoint,
+        [
+          'headers' => [
+            'Accept' => 'text/csv',
+          ],
+          'timeout' => 60,
+        ],
+        $accessToken
+      );
+      $body = (string) $response->getBody();
+      if ($body === '') {
+        throw new \RuntimeException('Attendee report response was empty.');
+      }
+      $trimmed = ltrim($body);
+      if ($trimmed !== '' && ($trimmed[0] === '{' || $trimmed[0] === '[')) {
+        throw new \RuntimeException('Attendee report endpoint returned JSON; configure a CSV report endpoint in go_to_webinar.settings.attendee_report_endpoint.');
+      }
+      return $body;
+    }
+    catch (RequestException $e) {
+      $message = $e->hasResponse() ? (string) $e->getResponse()->getBody() : $e->getMessage();
+      $this->logger->error('GoTo Webinar attendee report request failed: @message', ['@message' => $message]);
+      throw new \RuntimeException($message, 0, $e);
+    }
+    catch (\Exception $e) {
+      $this->logger->error('GoTo Webinar attendee report request failed: @message', ['@message' => $e->getMessage()]);
+      throw new \RuntimeException($e->getMessage(), 0, $e);
+    }
+  }
+
   protected function getAccessToken(): ?string {
     $goToConfig = $this->configFactory->get('go_to_webinar.settings');
     if ($goToConfig) {
@@ -143,6 +215,13 @@ class GoToWebinarService {
         }
 
         $this->logger->notice('GoTo access token from go_to_webinar settings expired. Attempting refresh.');
+        $refreshed = $this->refreshAccessToken();
+        if ($refreshed) {
+          return $refreshed;
+        }
+      }
+      elseif ($goToConfig->get('refresh_token')) {
+        $this->logger->notice('GoTo access token missing from go_to_webinar settings. Attempting refresh.');
         $refreshed = $this->refreshAccessToken();
         if ($refreshed) {
           return $refreshed;
@@ -165,10 +244,16 @@ class GoToWebinarService {
           return $refreshed;
         }
       }
+      elseif ($utilities->get('refresh_token')) {
+        $this->logger->notice('GoTo access token missing from txc_rba_utilities settings. Attempting refresh.');
+        $refreshed = $this->refreshAccessToken();
+        if ($refreshed) {
+          return $refreshed;
+        }
+      }
     }
 
-    $envToken = getenv('GOTO_WEBINAR_ACCESS_TOKEN') ?: getenv('GOTO_ACCESS_TOKEN');
-    return $envToken ? trim($envToken) : NULL;
+    return NULL;
   }
 
   protected function getOrganizerKey(): ?string {
@@ -188,7 +273,7 @@ class GoToWebinarService {
 
   private function tokenIsValid($expiration): bool {
     if (empty($expiration)) {
-      return TRUE;
+      return FALSE;
     }
     $expiration = (int) $expiration;
     $buffer = 300; // 5 minutes.
@@ -203,17 +288,15 @@ class GoToWebinarService {
       return NULL;
     }
 
-    $refreshToken = $goToConfig ? $goToConfig->get('refresh_token') : NULL;
-    if (empty($refreshToken) && $utilities) {
-      $refreshToken = $utilities->get('refresh_token');
-    }
+    $refreshSource = $this->resolveRefreshSource($goToConfig, $utilities);
+    $refreshToken = $refreshSource?->get('refresh_token');
 
     if (empty($refreshToken)) {
       $this->logger->warning('Unable to refresh GoTo access token: no refresh token stored.');
       return NULL;
     }
 
-    $credentialsSource = $utilities ?? $goToConfig;
+    $credentialsSource = $this->resolveCredentialsSource($goToConfig, $utilities);
     [$clientId, $clientSecret] = $this->resolveClientCredentials($credentialsSource);
     if (empty($clientId) || empty($clientSecret)) {
       $this->logger->warning('Unable to refresh GoTo access token: missing client credentials.');
@@ -289,6 +372,68 @@ class GoToWebinarService {
     ];
   }
 
+  private function resolveRefreshSource(?ConfigBase $goToConfig, ?ConfigBase $utilities): ?ConfigBase {
+    if ($goToConfig && $goToConfig->get('refresh_token')) {
+      return $goToConfig;
+    }
+    if ($utilities && $utilities->get('refresh_token')) {
+      return $utilities;
+    }
+    return NULL;
+  }
+
+  private function resolveCredentialsSource(?ConfigBase $goToConfig, ?ConfigBase $utilities): ?ConfigBase {
+    foreach ([$utilities, $goToConfig] as $config) {
+      if (!$config) {
+        continue;
+      }
+      [$clientId, $clientSecret] = $this->resolveClientCredentials($config);
+      if (!empty($clientId) && !empty($clientSecret)) {
+        return $config;
+      }
+    }
+    return $goToConfig ?? $utilities;
+  }
+
+  private function requestWithTokenRefreshRetry(string $method, string $url, array $options = [], ?string $accessTokenOverride = NULL): ResponseInterface {
+    $useOverride = !empty($accessTokenOverride);
+    $token = $accessTokenOverride ?: $this->getAccessToken();
+    if (empty($token)) {
+      throw new \RuntimeException('GoTo Webinar credentials are not configured.');
+    }
+
+    $options['headers'] = ($options['headers'] ?? []) + [
+      'Authorization' => 'Bearer ' . $token,
+    ];
+
+    try {
+      return $this->httpClient->request($method, $url, $options);
+    }
+    catch (RequestException $e) {
+      if ($useOverride || !$this->shouldRetryWithRefresh($e)) {
+        throw $e;
+      }
+
+      $this->logger->notice('GoTo API request returned an auth failure. Attempting token refresh and retry.');
+      $refreshedToken = $this->refreshAccessToken();
+      if (empty($refreshedToken)) {
+        throw $e;
+      }
+
+      $options['headers']['Authorization'] = 'Bearer ' . $refreshedToken;
+      return $this->httpClient->request($method, $url, $options);
+    }
+  }
+
+  private function shouldRetryWithRefresh(RequestException $e): bool {
+    if (!$e->hasResponse()) {
+      return FALSE;
+    }
+
+    $status = $e->getResponse()->getStatusCode();
+    return in_array($status, [401, 403], TRUE);
+  }
+
   private function fetchWebinarByKey(string $webinarKey, ?string $accessToken, ?string $organizerKey): array {
     if (empty($accessToken) || empty($organizerKey)) {
       return [];
@@ -296,13 +441,17 @@ class GoToWebinarService {
 
     try {
       $endpoint = sprintf('https://api.getgo.com/G2W/rest/v2/organizers/%s/webinars/%s', $organizerKey, $webinarKey);
-      $response = $this->httpClient->request('GET', $endpoint, [
-        'headers' => [
-          'Authorization' => 'Bearer ' . $accessToken,
-          'Accept' => 'application/json',
+      $response = $this->requestWithTokenRefreshRetry(
+        'GET',
+        $endpoint,
+        [
+          'headers' => [
+            'Accept' => 'application/json',
+          ],
+          'timeout' => 30,
         ],
-        'timeout' => 30,
-      ]);
+        $accessToken
+      );
 
       $body = json_decode((string) $response->getBody(), TRUE) ?? [];
       $this->logger->debug('Verification response for webinar @key: status @status, payload @payload', [
@@ -375,6 +524,9 @@ class GoToWebinarService {
       'lastName' => (string) $registrant['lastName'],
       'email' => (string) $registrant['email'],
     ];
+    if (!empty($registrant['source'])) {
+      $payload['source'] = (string) $registrant['source'];
+    }
 
     $this->logger->debug('Registering GoTo webinar attendee at @endpoint for @email. Payload: @payload', [
       '@endpoint' => $endpoint,
@@ -383,15 +535,19 @@ class GoToWebinarService {
     ]);
 
     try {
-      $response = $this->httpClient->request('POST', $endpoint, [
-        'headers' => [
-          'Authorization' => 'Bearer ' . $token,
-          'Accept' => 'application/json',
-          'Content-Type' => 'application/json',
+      $response = $this->requestWithTokenRefreshRetry(
+        'POST',
+        $endpoint,
+        [
+          'headers' => [
+            'Accept' => 'application/json',
+            'Content-Type' => 'application/json',
+          ],
+          'json' => $payload,
+          'timeout' => 30,
         ],
-        'json' => $payload,
-        'timeout' => 30,
-      ]);
+        $accessToken
+      );
 
       $data = json_decode((string) $response->getBody(), TRUE) ?? [];
 
@@ -399,6 +555,11 @@ class GoToWebinarService {
         '@email' => $payload['email'],
         '@webinar' => $webinarKey,
         '@status' => $response->getStatusCode(),
+      ]);
+      $this->logger->debug('GoTo webinar registration response for @email (@webinar): @response', [
+        '@email' => $payload['email'],
+        '@webinar' => $webinarKey,
+        '@response' => json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
       ]);
 
       return $data;
@@ -420,9 +581,20 @@ class GoToWebinarService {
         }
 
         $message = (string) $response->getBody();
+        $this->logger->error('GoTo webinar registration HTTP error for webinar @webinar (status @status) and email @email. Body: @body', [
+          '@webinar' => $webinarKey,
+          '@status' => $status,
+          '@email' => $payload['email'],
+          '@body' => $message,
+        ]);
       }
       else {
         $message = $e->getMessage();
+        $this->logger->error('GoTo webinar registration transport error for webinar @webinar and email @email: @message', [
+          '@webinar' => $webinarKey,
+          '@email' => $payload['email'],
+          '@message' => $message,
+        ]);
       }
 
       $this->logger->error('Failed to register GoTo webinar attendee for @webinar: @message', [

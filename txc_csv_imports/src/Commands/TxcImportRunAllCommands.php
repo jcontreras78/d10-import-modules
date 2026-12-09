@@ -20,6 +20,7 @@ class TxcImportRunAllCommands extends DrushCommands {
    */
   public function runAllImports(): void {
     $output = new ConsoleOutput();
+    $nonInteractive = !$this->input()->isInteractive();
 
     $imports = [
       'txc-import:users' => [
@@ -38,6 +39,7 @@ class TxcImportRunAllCommands extends DrushCommands {
           'force-update' => 'Update every record, regardless of changes.',
           'continue' => 'Resume the import process from the last saved progress.',
           'remove-extras' => 'Remove incorrect made profiles.',
+          'fix-caps' => 'Fix all-caps first/last names already imported in D10 and exit.',
         ],
       ],
       'txc-import:memberships' => [
@@ -71,7 +73,16 @@ class TxcImportRunAllCommands extends DrushCommands {
           'check-quizes' => 'Generate a missing quiz report (no import).',
           'clean-orphans-only' => 'Clean orphaned quiz_result field rows and exit.',
           'skip-report' => 'Only gather skip statistics without importing data.',
+          'create-missing-quizzes' => 'Create placeholder quiz entities when referenced quizzes are missing.',
         ],
+      ],
+      'txc-import:update-email-sent' => [
+        'label' => 'Email Sent Backfill',
+        'options' => [],
+      ],
+      'txc-import:update-user-notification' => [
+        'label' => 'User Notification Backfill',
+        'options' => [],
       ],
     ];
 
@@ -83,7 +94,7 @@ class TxcImportRunAllCommands extends DrushCommands {
       $output->writeln(' - ' . $imports[$command]['label']);
     }
 
-    if (!$this->io()->confirm('Use default order?', TRUE)) {
+    if (!$nonInteractive && !$this->io()->confirm('Use default order?', TRUE)) {
       $remaining = $defaultOrder;
       $order = [];
       while (!empty($remaining)) {
@@ -101,12 +112,26 @@ class TxcImportRunAllCommands extends DrushCommands {
 
     foreach ($order as $command) {
       $label = $imports[$command]['label'];
+      if (!$nonInteractive && !$this->io()->confirm("Run {$label} import?", TRUE)) {
+        $output->writeln("<comment>Skipping {$label}.</comment>");
+        continue;
+      }
+
       $output->writeln("\n<info>Configure options for {$label}</info>");
-      $options = [];
-      foreach ($imports[$command]['options'] as $option => $description) {
-        $prompt = "Enable --{$option}? {$description}";
-        if ($this->io()->confirm($prompt, FALSE)) {
-          $options[$option] = TRUE;
+      $options = $this->defaultOptions($command);
+      if ($nonInteractive) {
+        $output->writeln('<comment>Using default options.</comment>');
+      }
+      else {
+        foreach ($imports[$command]['options'] as $option => $description) {
+          $prompt = "Enable --{$option}? {$description}";
+          $default = !empty($options[$option]);
+          if ($this->io()->confirm($prompt, $default)) {
+            $options[$option] = TRUE;
+          }
+          else {
+            unset($options[$option]);
+          }
         }
       }
 
@@ -130,10 +155,18 @@ class TxcImportRunAllCommands extends DrushCommands {
         if ($errorOutput !== '') {
           $output->writeln($errorOutput);
         }
-        if (!$this->io()->confirm('Continue to next import?', FALSE)) {
+        if ($nonInteractive || !$this->io()->confirm('Continue to next import?', FALSE)) {
           return;
         }
       }
     }
+
+  }
+
+  protected function defaultOptions(string $command): array {
+    if (in_array($command, ['txc-import:quiz-results', 'txc-import:webinar-results'], TRUE)) {
+      return ['no-update' => TRUE];
+    }
+    return [];
   }
 }

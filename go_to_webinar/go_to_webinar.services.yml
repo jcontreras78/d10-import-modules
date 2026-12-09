@@ -30,3 +30,16 @@ services:
       - '@password_generator'
       - '@go_to_webinar.result_storage'
       - '@database'
+
+  go_to_webinar.api_importer:
+    class: 'Drupal\go_to_webinar\Services\GoToWebinarApiImportService'
+    arguments:
+      - '@entity_type.manager'
+      - '@go_to_webinar.api'
+      - '@go_to_webinar.csv_parser'
+      - '@go_to_webinar.batch_storage'
+      - '@go_to_webinar.attendance_calculator'
+      - '@logger.channel.go_to_webinar'
+      - '@datetime.time'
+      - '@state'
+      - '@file_system'

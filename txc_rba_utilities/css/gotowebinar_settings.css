@@ -1,0 +1,76 @@
+.gtw-settings-layout {
+  display: flex;
+  gap: 24px;
+  align-items: flex-start;
+}
+
+.gtw-settings-main {
+  flex: 1 1 640px;
+  min-width: 0;
+}
+
+.gtw-settings-sidebar {
+  flex: 0 0 320px;
+  max-width: 360px;
+}
+
+.gtw-settings-help {
+  background: #f6f7fb;
+  border: 1px solid #e3e6f0;
+  border-radius: 10px;
+  padding: 16px;
+  font-size: 14px;
+  line-height: 1.4;
+}
+
+.gtw-settings-help h3 {
+  margin: 0 0 8px;
+  font-size: 16px;
+}
+
+.gtw-settings-help ul {
+  margin: 8px 0 0;
+  padding-left: 18px;
+}
+
+.gtw-settings-help li {
+  margin: 6px 0;
+}
+
+.gtw-copy-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.gtw-copy-row .form-item {
+  flex: 0 1 auto;
+  margin-bottom: 0;
+}
+
+.gtw-copy-row input.form-text {
+  width: 420px;
+  max-width: 100%;
+}
+
+.gtw-copy-button {
+  white-space: nowrap;
+  padding: 6px 10px;
+  min-width: 36px;
+}
+
+.gtw-copy-button.is-copied {
+  border-color: #2c7a4b;
+  color: #2c7a4b;
+}
+
+@media (max-width: 960px) {
+  .gtw-settings-layout {
+    flex-direction: column;
+  }
+
+  .gtw-settings-sidebar {
+    max-width: none;
+    width: 100%;
+  }
+}
